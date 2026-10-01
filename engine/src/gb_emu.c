@@ -294,6 +294,11 @@ static int step(GbEmu *gb) {
 
 	op_pc = gb->pc;
 	op = fetch8(gb);
+	/* Preserve the instruction that most recently changed/advanced PC.  This
+	 * makes a legal but unexpected trip through a restart vector diagnosable
+	 * on hardware without changing emulation behaviour. */
+	gb->last_pc = op_pc;
+	gb->last_opcode = op;
 	if (op >= 0x40 && op <= 0x7F) {
 		if (op == 0x76) { gb->halted = 1; return 4; }
 		set_r(gb, (op >> 3) & 7, get_r(gb, op & 7));
@@ -393,7 +398,16 @@ static int step(GbEmu *gb) {
 	case 0xFA: nn=fetch16(gb);SET_A(gb,read8(gb,nn));cycles=16;break;
 	case 0xFB: gb->ime_delay=2;break;
 	case 0xFE: sub_a(gb,fetch8(gb),0,0);cycles=8;break;
-	case 0xFF: push16(gb,gb->pc);gb->pc=0x38;cycles=16;break;
+	case 0xFF:
+		/* RST $38 is an official LR35902 instruction.  Record its origin before
+		 * executing it so a startup loop at the vector can be traced on the PS1. */
+		gb->rst38_source_pc = op_pc;
+		gb->rst38_return_pc = gb->pc;
+		gb->rst38_count++;
+		push16(gb, gb->pc);
+		gb->pc = 0x38;
+		cycles = 16;
+		break;
 	default:
 		/* Official Pokémon ROM code never uses an undocumented LR35902 opcode.
 		 * Record one as a hard fault rather than silently treating it as a NOP:

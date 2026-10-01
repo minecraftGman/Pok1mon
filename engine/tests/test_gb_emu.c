@@ -66,10 +66,30 @@ static void records_unsupported_opcode(void) {
 	assert(gb.fault_pc == 0x0100);
 }
 
+static void traces_rst38_origin(void) {
+	uint8_t rom[0x100000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* RST $38 pushes the byte immediately after itself, then starts executing
+	 * the restart-vector routine. Keep that routine halted so the recorded
+	 * provenance can be asserted after a full frame budget. */
+	rom[0x100] = 0xFF;
+	rom[0x038] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.rst38_source_pc == 0x0100);
+	assert(gb.rst38_return_pc == 0x0101);
+	assert(gb.rst38_count == 1);
+	assert(gb.last_pc == 0x0038);
+	assert(gb.last_opcode == 0x76);
+	assert(gb.sp == 0xFFFC);
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
 	progresses_when_lcd_is_disabled();
 	records_unsupported_opcode();
+	traces_rst38_origin();
 	return 0;
 }

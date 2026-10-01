@@ -189,19 +189,28 @@ static void hex_at(char *out, int offset, uint16_t value, int digits) {
  * enough state to trace the next fault rather than leaving a silent white
  * screen indefinitely. */
 static void report_blank_game_boy_video(const GbEmu *game) {
-	char cpu[] = "PC 0000 LCDC 00 BANK 00";
-	char irq[] = "LY 00 IE 00 IF 00";
+	char cpu[] = "PC 0000 PREV 0000 OP 00";
+	char rst[] = "RST 0000 TO 0000 N 0000";
+	char state[] = "SP 0000 IE 00 IF 00 I0H0";
+	/* The current PC alone cannot tell whether $0038 is a normal restart
+	 * vector, a bad jump, or a bad return.  Show the previous instruction plus
+	 * the last RST $38 origin and its pushed return address. */
 	hex_at(cpu, 3, game->pc, 4);
-	hex_at(cpu, 13, game->io[0x40], 2);
-	hex_at(cpu, 21, game->rom_bank, 2);
-	hex_at(irq, 3, game->io[0x44], 2);
-	hex_at(irq, 9, game->io[0x7F], 2);
-	hex_at(irq, 15, game->io[0x0F], 2);
+	hex_at(cpu, 13, game->last_pc, 4);
+	hex_at(cpu, 21, game->last_opcode, 2);
+	hex_at(rst, 4, game->rst38_source_pc, 4);
+	hex_at(rst, 12, game->rst38_return_pc, 4);
+	hex_at(rst, 19, game->rst38_count, 4);
+	hex_at(state, 3, game->sp, 4);
+	hex_at(state, 11, game->io[0x7F], 2);
+	hex_at(state, 17, game->io[0x0F], 2);
+	hex_at(state, 21, game->ime, 1);
+	hex_at(state, 24, game->halted, 1);
 	screen_set_bg(96, 0, 96);
 	/* Rebuild the text every display cycle. A one-time text submission would
 	 * alternate with the cleared half of the double buffer and be hard to read. */
 	for (;;)
-		show("Game Boy startup stayed blank", cpu, irq, "Core trace required");
+		show("Game Boy startup stayed blank", cpu, rst, state);
 }
 
 static void report_game_boy_fault(const GbEmu *game) {

@@ -46,6 +46,14 @@ typedef struct {
 	uint8_t fault;
 	uint8_t fault_opcode;
 	uint16_t fault_pc;
+	/* Minimal control-flow trace retained for the PS1-side startup diagnostic.
+	 * RST $38 is a legal instruction, so it needs explicit provenance rather
+	 * than being reported as an invalid opcode. */
+	uint16_t last_pc;
+	uint8_t last_opcode;
+	uint16_t rst38_source_pc;
+	uint16_t rst38_return_pc;
+	uint16_t rst38_count;
 	uint16_t pixels[GB_SCREEN_W * GB_SCREEN_H] __attribute__((aligned(4)));
 } GbEmu;
 
