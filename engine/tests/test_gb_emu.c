@@ -35,8 +35,26 @@ static void switches_mbc3_rom_banks(void) {
 	assert(gb.hram[0] == 0x5A);
 }
 
+static void progresses_when_lcd_is_disabled(void) {
+	uint8_t rom[0x100000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* LD A,$00; LDH ($40),A; LD A,$5A; LD ($FF80),A; HALT.
+	 * Pokémon uses the same LCD-off state while it prepares startup video. */
+	rom[0x100] = 0x3E; rom[0x101] = 0x00;
+	rom[0x102] = 0xE0; rom[0x103] = 0x40;
+	rom[0x104] = 0x3E; rom[0x105] = 0x5A;
+	rom[0x106] = 0xEA; rom[0x107] = 0x80; rom[0x108] = 0xFF;
+	rom[0x109] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb_emu_run_frame(&gb, 0);
+	assert((gb.io[0x40] & 0x80) == 0);
+	assert(gb.hram[0] == 0x5A);
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
+	progresses_when_lcd_is_disabled();
 	return 0;
 }

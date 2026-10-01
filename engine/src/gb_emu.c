@@ -506,7 +506,7 @@ static void tick(GbEmu *gb, int cycles) {
 		if (++gb->io[0x44] == 144) {
 			gb->io[0x0F] |= 1;
 			render(gb);
-			gb->frame_ready = 1;
+			/* Frame pacing is owned by gb_emu_run_frame's fixed cycle budget. */
 		} else if (gb->io[0x44] > 153) {
 			gb->io[0x44] = 0;
 		}
@@ -537,8 +537,18 @@ const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
 		gb->io[0x0F] |= 0x10;
 		gb->previous_buttons = buttons;
 	}
+	int elapsed = 0;
+
 	gb->buttons = buttons;
-	gb->frame_ready = 0;
-	while (!gb->frame_ready) tick(gb, step(gb));
+	/* A Game Boy frame is 154 scanlines of 456 CPU cycles.  Waiting only for
+	 * a VBlank edge is not viable here: Pokémon deliberately turns the LCD
+	 * off during its boot setup, and disabled LCD hardware never emits that
+	 * edge.  Advance a full, bounded emulated frame instead so setup code
+	 * continues and the PS1 frontend can continue presenting frames. */
+	while (elapsed < 70224) {
+		int cycles = step(gb);
+		tick(gb, cycles);
+		elapsed += cycles;
+	}
 	return gb->pixels;
 }

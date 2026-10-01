@@ -218,8 +218,9 @@ int main(int argc, const char **argv) {
 		hang();
 	}
 
-	/* The controller is sampled once per Game Boy frame. Game Boy VBlank is
-	 * nearly 60 Hz, so screen_game's VSync also supplies stable pacing. */
+	/* The controller is sampled once per fixed Game Boy frame budget.  This
+	 * intentionally keeps startup progressing when the ROM temporarily disables
+	 * the Game Boy LCD, while screen_game's VSync supplies PS1 display pacing. */
 	pads_init();
 	screen_set_bg(0, 0, 0);
 	for (;;) {

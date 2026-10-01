@@ -43,7 +43,6 @@ typedef struct {
 	uint8_t buttons;
 	uint8_t previous_buttons;
 	uint8_t stat_line;
-	uint8_t frame_ready;
 	uint16_t pixels[GB_SCREEN_W * GB_SCREEN_H] __attribute__((aligned(4)));
 } GbEmu;
 
@@ -51,7 +50,10 @@ typedef struct {
  * to cartridge address 0x0100. Returns 0 when the supplied ROM cannot be executed. */
 int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size);
 
-/* Runs until the next Game Boy VBlank and returns a 160x144 PS1 BGR555 framebuffer. */
+/* Runs one Game Boy frame (70,224 CPU cycles) and returns a 160x144 PS1
+ * BGR555 framebuffer.  The fixed cycle budget deliberately advances startup
+ * code even while the Game Boy LCD is disabled, because that hardware state
+ * produces no VBlank interrupt. */
 const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons);
 
 #endif
