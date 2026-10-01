@@ -10,10 +10,58 @@ on:
 env:
   CARGO_TERM_COLOR: always
   BIN: pkmn-ps1-builder
+  PSN00BSDK_VERSION: "0.24"
 
 jobs:
+  # 1) Compile the PS1 engine once; every platform build embeds the result.
+  engine:
+    name: PS1 engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache PSn00bSDK
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/psn00bsdk
+          key: psn00bsdk-${{ env.PSN00BSDK_VERSION }}-linux
+
+      - name: Download PSn00bSDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/psn00bsdk
+          curl -fsSL -o /tmp/psn.zip \
+            "https://github.com/Lameguy64/PSn00bSDK/releases/download/v${PSN00BSDK_VERSION}/PSn00bSDK-${PSN00BSDK_VERSION}-Linux.zip"
+          unzip -q /tmp/psn.zip -d ~/psn00bsdk
+
+      - name: Host unit tests (ROM header parser)
+        working-directory: engine
+        run: |
+          cc -Wall -Wextra -Isrc src/gb_header.c tests/test_gb_header.c -o /tmp/test_gb_header
+          /tmp/test_gb_header
+
+      - name: Build engine
+        working-directory: engine
+        run: |
+          sudo apt-get install -y ninja-build
+          SDK="$HOME/psn00bsdk/PSn00bSDK-${PSN00BSDK_VERSION}-Linux"
+          export PSN00BSDK_LIBS="$SDK/lib/libpsn00b"
+          export PATH="$SDK/bin:$PATH"
+          cmake --preset default
+          cmake --build build
+          head -c 8 build/engine.exe | grep -q "PS-X EXE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-exe
+          path: engine/build/engine.exe
+          if-no-files-found: error
+
+  # 2) Build the GUI for each OS with the engine embedded.
   build:
     name: ${{ matrix.name }}
+    needs: engine
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -24,6 +72,11 @@ jobs:
           - { name: macos-arm64, os: macos-latest,   exe: "",     pack: tar }
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-exe
+          path: engine/build
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -72,6 +125,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: ${{ env.BIN }}-*
           path: artifacts
           merge-multiple: true
 
