@@ -1,6 +1,8 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod build;
+mod cdimage;
+mod engine;
 mod rom;
 
 use eframe::egui::{self, Color32, RichText};
@@ -12,16 +14,16 @@ use std::{
 
 enum Msg {
     Log(String),
-    Done(Result<build::Outcome, String>),
+    Done(Result<PathBuf, String>),
 }
 
 struct App {
     rom_path: Option<PathBuf>,
     rom: Vec<u8>,
     info: Option<rom::RomInfo>,
-    engine: Option<PathBuf>,
+    engine_override: Option<PathBuf>, // developer option
     out_dir: Option<PathBuf>,
-    mkpsxiso: Option<PathBuf>,
+    license: Option<PathBuf>,
     log: Vec<String>,
     rx: Option<Receiver<Msg>>,
     status: Option<(bool, String)>, // (ok, text)
@@ -29,17 +31,13 @@ struct App {
 
 impl Default for App {
     fn default() -> Self {
-        let engine = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("ENGINE.EXE")))
-            .filter(|p| p.exists());
         Self {
             rom_path: None,
             rom: Vec::new(),
             info: None,
-            engine,
+            engine_override: None,
             out_dir: None,
-            mkpsxiso: None,
+            license: None,
             log: Vec::new(),
             rx: None,
             status: None,
@@ -64,18 +62,27 @@ impl App {
     }
 
     fn start_build(&mut self, ctx: &egui::Context) {
-        let (Some(info), Some(engine), Some(out_dir)) =
-            (&self.info, self.engine.clone(), self.out_dir.clone())
-        else {
-            return;
-        };
+        let (Some(info), Some(out_dir)) = (&self.info, self.out_dir.clone()) else { return };
         let Some(version) = info.version else { return };
+        let engine = match &self.engine_override {
+            Some(p) => match std::fs::read(p) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.status = Some((false, format!("Could not read engine override: {e}")));
+                    return;
+                }
+            },
+            None => match engine::bundled() {
+                Some(b) => b.to_vec(),
+                None => return,
+            },
+        };
         let req = build::BuildRequest {
             rom: self.rom.clone(),
             version,
-            engine_exe: engine,
+            engine,
             out_dir,
-            mkpsxiso: self.mkpsxiso.clone(),
+            license: self.license.clone(),
         };
         let (tx, rx) = channel();
         self.rx = Some(rx);
@@ -104,11 +111,7 @@ impl App {
                 Msg::Done(r) => {
                     finished = true;
                     self.status = Some(match r {
-                        Ok(build::Outcome::Image(p)) => (true, format!("Disc image ready: {}", p.display())),
-                        Ok(build::Outcome::Staged(p)) => (
-                            true,
-                            format!("Staged in {} (install mkpsxiso to produce BIN/CUE)", p.display()),
-                        ),
+                        Ok(p) => (true, format!("Disc image ready: {}", p.display())),
                         Err(e) => (false, e),
                     });
                 }
@@ -136,7 +139,7 @@ impl eframe::App for App {
         let building = self.rx.is_some();
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Pokémon Red/Blue → PlayStation builder");
+            ui.heading("Pokémon Red/Blue to PlayStation builder");
             ui.label("Supply your own ROM. Red in, Red out. Blue in, Blue out.");
             ui.separator();
 
@@ -161,6 +164,9 @@ impl eframe::App for App {
                         ui.label(format!("{}: {}", c.label, c.detail));
                     });
                 }
+                if !info.title.is_empty() {
+                    ui.label(RichText::new(format!("Header title: {}   SHA-1: {}", info.title, info.sha1)).small().weak());
+                }
                 match info.version {
                     Some(v) => ui.label(RichText::new(format!("Detected: {}", v.name())).size(18.0).strong()),
                     None => ui.label(RichText::new("Unsupported ROM").size(18.0).color(Color32::from_rgb(230, 90, 90))),
@@ -168,15 +174,7 @@ impl eframe::App for App {
             }
             ui.separator();
 
-            ui.label(RichText::new("2. PS1 engine (ENGINE.EXE)").strong());
-            ui.horizontal(|ui| {
-                if ui.button("Browse…").clicked() {
-                    self.engine = rfd::FileDialog::new().add_filter("PS-X EXE", &["exe", "EXE"]).pick_file().or(self.engine.take());
-                }
-                path_label(ui, &self.engine, "not set");
-            });
-
-            ui.label(RichText::new("3. Output folder").strong());
+            ui.label(RichText::new("2. Output folder").strong());
             ui.horizontal(|ui| {
                 if ui.button("Browse…").clicked() {
                     self.out_dir = rfd::FileDialog::new().pick_folder().or(self.out_dir.take());
@@ -186,16 +184,33 @@ impl eframe::App for App {
 
             ui.collapsing("Advanced", |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("mkpsxiso:");
+                    ui.label("Engine override (developers):");
                     if ui.button("Browse…").clicked() {
-                        self.mkpsxiso = rfd::FileDialog::new().pick_file().or(self.mkpsxiso.take());
+                        self.engine_override = rfd::FileDialog::new().pick_file().or(self.engine_override.take());
                     }
-                    path_label(ui, &self.mkpsxiso, "auto-detect (next to this app, then PATH)");
+                    if self.engine_override.is_some() && ui.button("Clear").clicked() {
+                        self.engine_override = None;
+                    }
                 });
+                path_label(ui, &self.engine_override, "using the bundled engine");
+                ui.horizontal(|ui| {
+                    ui.label("PS1 licence file (optional):");
+                    if ui.button("Browse…").clicked() {
+                        self.license = rfd::FileDialog::new().pick_file().or(self.license.take());
+                    }
+                    if self.license.is_some() && ui.button("Clear").clicked() {
+                        self.license = None;
+                    }
+                });
+                path_label(ui, &self.license, "none: boots in emulators and modded consoles");
             });
             ui.separator();
 
-            let ready = self.info.as_ref().is_some_and(|i| i.buildable()) && self.engine.is_some() && self.out_dir.is_some();
+            let have_engine = self.engine_override.is_some() || engine::bundled().is_some();
+            let ready = self.info.as_ref().is_some_and(|i| i.buildable()) && have_engine && self.out_dir.is_some();
+            if !have_engine {
+                ui.label(RichText::new("This build has no bundled PS1 engine (developer build). Build ./engine first, or set an override under Advanced.").color(Color32::from_rgb(230, 170, 60)));
+            }
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready && !building, egui::Button::new(RichText::new("Build disc image").size(16.0))).clicked() {
                     self.start_build(ctx);
@@ -217,10 +232,65 @@ impl eframe::App for App {
     }
 }
 
+/// Headless mode: `pkmn-ps1-builder --cli <rom.gb> <output-dir>`. Returns the process exit code.
+fn cli(rom_path: &str, out_dir: &str) -> i32 {
+    let data = match std::fs::read(rom_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("cannot read {rom_path}: {e}");
+            return 1;
+        }
+    };
+    let info = rom::analyze(&data);
+    for c in &info.checks {
+        println!("[{}] {}: {}", if c.ok { " ok " } else { "FAIL" }, c.label, c.detail);
+    }
+    let Some(version) = info.version.filter(|_| info.buildable()) else {
+        eprintln!("unsupported ROM: need a US/EU Pokémon Red or Blue dump");
+        return 2;
+    };
+    let Some(engine) = engine::bundled() else {
+        eprintln!("this build has no bundled PS1 engine (see engine/README.md)");
+        return 3;
+    };
+    println!("Detected {}", version.name());
+    let req = build::BuildRequest {
+        rom: data,
+        version,
+        engine: engine.to_vec(),
+        out_dir: out_dir.into(),
+        license: None,
+    };
+    match build::run(&req, &mut |l| println!("{l}")) {
+        Ok(cue) => {
+            println!("OK: {}", cue.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("build failed: {e}");
+            4
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--cli") {
+        if args.len() != 3 {
+            eprintln!("usage: pkmn-ps1-builder --cli <rom.gb> <output-dir>");
+            std::process::exit(64);
+        }
+        std::process::exit(cli(&args[1], &args[2]));
+    }
+
+    let mut app = App::default();
+    if let Some(path) = args.first() {
+        app.load_rom(path.into()); // optional: preload a ROM given on the command line
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([640.0, 560.0]).with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("Pokémon PS1 Builder", options, Box::new(|_cc| Box::<App>::default()))
+    eframe::run_native("Pokémon PS1 Builder", options, Box::new(|_cc| Box::new(app)))
 }
