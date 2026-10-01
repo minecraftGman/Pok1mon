@@ -23,10 +23,10 @@
 #define GB_TEX_X 320
 #define GB_TEX_Y 0
 
-/* libpad's digital-pad bit layout. These numeric masks avoid any dependency on
- * SDK-specific shorthand names while PadRead() supplies the standard value. */
-#define PAD_SELECT 0x0100
-#define PAD_START  0x0800
+/* Standard digital-pad bit layout in the two-byte buffer managed by libpad.
+ * The PS1 sends these bits active-low. */
+#define PAD_SELECT 0x0001
+#define PAD_START  0x0008
 #define PAD_UP     0x0010
 #define PAD_RIGHT  0x0020
 #define PAD_DOWN   0x0040
@@ -35,6 +35,11 @@
 #define PAD_CIR    0x2000
 #define PAD_CROSS  0x4000
 #define PAD_SQR    0x8000
+#define PAD_BUF_SIZE 34
+
+/* InitPAD/StartPAD fill these asynchronously through the BIOS. Two aligned
+ * buffers support both controller ports, although gameplay reads port 1 only. */
+static uint8_t pad_buffers[2][PAD_BUF_SIZE] __attribute__((aligned(4)));
 
 typedef struct {
 	DISPENV  disp;
@@ -107,24 +112,38 @@ static void screen_game(const uint16_t *pixels) {
 	LoadImage(&texture, (uint32_t *)pixels);
 	setPolyFT4(quad);
 	setRGB0(quad, 128, 128, 128);
-	setXY0(quad, 0, 0);
-	setXY1(quad, SCREEN_W, 0);
-	setXY2(quad, 0, SCREEN_H);
-	setXY3(quad, SCREEN_W, SCREEN_H);
-	setUV0(quad, 0, 0);
-	setUV1(quad, GB_SCREEN_W - 1, 0);
-	setUV2(quad, 0, GB_SCREEN_H - 1);
-	setUV3(quad, GB_SCREEN_W - 1, GB_SCREEN_H - 1);
-	setTPage(quad, getTPage(2, 0, GB_TEX_X, GB_TEX_Y));
+	setXY4(quad, 0, 0, SCREEN_W, 0, 0, SCREEN_H, SCREEN_W, SCREEN_H);
+	setUV4(quad, 0, 0, GB_SCREEN_W - 1, 0,
+	       0, GB_SCREEN_H - 1, GB_SCREEN_W - 1, GB_SCREEN_H - 1);
+	setTPage(quad, 2, 0, GB_TEX_X, GB_TEX_Y);
 	addPrim(&f->ot[0], quad);
 	screen.next += sizeof(*quad);
 	screen_flip();
 }
 
+static void pads_init(void) {
+	int i;
+	/* Until the first successful BIOS poll, make the buffers represent a pad
+	 * with every button released rather than accidentally starting the game. */
+	for (i = 0; i < PAD_BUF_SIZE * 2; i++)
+		((uint8_t *)pad_buffers)[i] = 0xFF;
+	InitPAD(pad_buffers[0], PAD_BUF_SIZE, pad_buffers[1], PAD_BUF_SIZE);
+	StartPAD();
+	ChangeClearPAD(0);
+}
+
+static uint16_t read_pad0(void) {
+	/* A nonzero status byte means the controller is not presently usable.
+	 * Treat it as no buttons held. The two button bytes are low byte then high
+	 * byte on the target's little-endian CPU. */
+	if (pad_buffers[0][0] != 0)
+		return 0xFFFF;
+	return (uint16_t)(pad_buffers[0][2] | ((uint16_t)pad_buffers[0][3] << 8));
+}
+
 static uint8_t game_buttons(uint16_t pad) {
-	/* libpad uses active-low bits: PadRead() reports a cleared bit for every
-	 * pressed button. Convert that representation before mapping it to the
-	 * Game Boy's active-high input state. */
+	/* libpad uses active-low bits: a cleared bit represents a pressed button.
+	 * Convert that representation before mapping it to Game Boy input. */
 	uint16_t pressed = (uint16_t)~pad;
 	uint8_t out = 0;
 	if (pressed & PAD_RIGHT)  out |= GB_BTN_RIGHT;
@@ -201,10 +220,10 @@ int main(int argc, const char **argv) {
 
 	/* The controller is sampled once per Game Boy frame. Game Boy VBlank is
 	 * nearly 60 Hz, so screen_game's VSync also supplies stable pacing. */
-	PadInit(0);
+	pads_init();
 	screen_set_bg(0, 0, 0);
 	for (;;) {
-		uint16_t pad = PadRead(0);
+		uint16_t pad = read_pad0();
 		const uint16_t *pixels = gb_emu_run_frame(&game, game_buttons(pad));
 		screen_game(pixels);
 	}
