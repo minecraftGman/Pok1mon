@@ -4,13 +4,15 @@ Native Rust/egui tool. The user supplies **only** a Pokémon Red or Blue (UE) RO
 (`engine/`, C + PSn00bSDK) is compiled by CI and embedded in the builder binary. The tool verifies
 the ROM (size, header checksum, SHA-1) and writes a PlayStation **BIN/CUE** containing the engine
 (`ENGINE.EXE`), `SYSTEM.CNF`, and the ROM as `GAME.GB`.
-Red in -> `pokemon_red_ps1.bin/.cue`, Blue in -> `pokemon_blue_ps1.bin/.cue`.
+Red in -> `pokemon_red_ps1.bin/.cue`, Blue in -> `pokemon_blue_ps1.bin/.cue`. The PS1 engine runs the supplied ROM after validation: use the D-pad, Cross/Square for A, Circle/Triangle for B, and the normal Select/Start controls. The current runtime has gameplay video and input; audio, link cable, RTC, and persistent saves are still future work.
 
     ./engine/build.sh          # once: compile the PS1 engine (see engine/README.md)
     cargo run --release        # GUI; bundles engine/build/engine.exe
 
-Headless: `pkmn-ps1-builder --cli rom.gb out_dir/`. Exit codes: 0 ok, 2 unsupported ROM,
-3 no bundled engine, 4 build failure. Passing a ROM path as the only argument preloads it in the GUI.
+Headless: `pkmn-ps1-builder --cli rom.gb out_dir/ [--engine-exe]`. The optional `--engine-exe`
+exports a companion PS-X executable next to the BIN/CUE; it is not a Windows application and still
+requires the disc image to provide `GAME.GB`. Exit codes: 0 ok, 2 unsupported ROM, 3 no bundled
+engine, 4 build failure. Passing a ROM path as the only argument preloads it in the GUI.
 
 No external tools needed. `src/cdimage.rs` writes the disc itself: ISO9660 + CD-ROM XA,
 MODE2/2352 sectors with EDC/ECC, directory records with XA attributes, path tables, CUE sheet.

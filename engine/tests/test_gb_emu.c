@@ -1,0 +1,42 @@
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "gb_emu.h"
+
+static void run_basic_program(void) {
+	uint8_t rom[0x100000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* LD A,$0F; ADD A,$01; LD ($FF80),A; HALT */
+	rom[0x100] = 0x3E; rom[0x101] = 0x0F;
+	rom[0x102] = 0xC6; rom[0x103] = 0x01;
+	rom[0x104] = 0xEA; rom[0x105] = 0x80; rom[0x106] = 0xFF;
+	rom[0x107] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.hram[0] == 0x10);
+	assert((gb.af & 0xF0) == 0x20); /* half carry; zero, subtract, carry clear */
+}
+
+static void switches_mbc3_rom_banks(void) {
+	uint8_t rom[0x100000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* LD A,$02; LD ($2000),A; LD A,($4000); LD ($FF80),A; HALT */
+	rom[0x100] = 0x3E; rom[0x101] = 0x02;
+	rom[0x102] = 0xEA; rom[0x103] = 0x00; rom[0x104] = 0x20;
+	rom[0x105] = 0xFA; rom[0x106] = 0x00; rom[0x107] = 0x40;
+	rom[0x108] = 0xEA; rom[0x109] = 0x80; rom[0x10A] = 0xFF;
+	rom[0x10B] = 0x76;
+	rom[2 * 0x4000] = 0x5A;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.hram[0] == 0x5A);
+}
+
+int main(void) {
+	run_basic_program();
+	switches_mbc3_rom_banks();
+	return 0;
+}

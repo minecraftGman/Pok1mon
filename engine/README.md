@@ -3,16 +3,24 @@
 Native PlayStation 1 program, built with [PSn00bSDK](https://github.com/Lameguy64/PSn00bSDK) (v0.24).
 It contains **no Nintendo data**: at boot it reads the user's ROM from the disc as `\GAME.GB;1`.
 
-## Current milestone (0): boot + ROM detection
-Reads `GAME.GB`, verifies size and header checksum, identifies Red or Blue by header title, and shows
-the result (red screen = Red, blue screen = Blue, amber = unsupported, purple = disc error).
+## Current milestone (1): playable DMG runtime
+Reads `GAME.GB`, verifies size and header checksum, then runs the supplied Red or Blue ROM through a
+native DMG Game Boy runtime. The runtime implements the LR35902 CPU, MBC3 ROM/RAM banking, LCD tile,
+window, sprite rendering, timer and interrupt hardware, and digital controller input. It presents the
+160x144 DMG frame as a 320x240 PS1 texture. Cross (or Square) is A, Circle (or Triangle) is B, and the
+D-pad, Select, and Start map directly to their Game Boy counterparts. Audio, link cable support, RTC,
+and persistent cartridge saves are not yet implemented.
+
+If validation fails, the original diagnostics remain: red/blue startup identifies the accepted ROM,
+amber marks an unsupported ROM, and purple marks a disc error.
 
 ## Layout
 | File | Purpose |
 |---|---|
 | `src/gb_header.[ch]` | ROM header parsing. Pure C; unit-tested on the host (`tests/`). |
+| `src/gb_emu.[ch]` | Host-testable DMG CPU, mapper, timer, display, and input runtime. |
 | `src/disc_read.[ch]` | Reads a whole file from the CD via libpsxcd. |
-| `src/main.c` | Double-buffered display, text output, boot flow. |
+| `src/main.c` | PS1 controller, double-buffered display, boot flow, and DMG framebuffer presentation. |
 
 ## Building
 CI does this automatically and the Rust builder embeds the result. Locally:

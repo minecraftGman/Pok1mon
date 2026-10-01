@@ -1,0 +1,57 @@
+/* Compact DMG Game Boy runtime used by the PS1 engine.  It executes the ROM supplied
+ * by the user at runtime; no game data is compiled into the engine. */
+#ifndef GB_EMU_H
+#define GB_EMU_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define GB_SCREEN_W 160
+#define GB_SCREEN_H 144
+
+/* Buttons use the DMG joypad layout. */
+enum {
+	GB_BTN_RIGHT  = 0x01,
+	GB_BTN_LEFT   = 0x02,
+	GB_BTN_UP     = 0x04,
+	GB_BTN_DOWN   = 0x08,
+	GB_BTN_A      = 0x10,
+	GB_BTN_B      = 0x20,
+	GB_BTN_SELECT = 0x40,
+	GB_BTN_START  = 0x80
+};
+
+typedef struct {
+	const uint8_t *rom;
+	size_t rom_size;
+	uint8_t vram[0x2000];
+	uint8_t eram[0x8000]; /* 4 x 8 KiB MBC3 RAM banks */
+	uint8_t wram[0x2000];
+	uint8_t oam[0xA0];
+	uint8_t io[0x80];
+	uint8_t hram[0x7F];
+	uint16_t af, bc, de, hl, sp, pc;
+	uint16_t div_counter;
+	uint16_t timer_counter;
+	uint16_t ppu_counter;
+	uint8_t rom_bank;
+	uint8_t ram_bank;
+	uint8_t ram_enabled;
+	uint8_t ime;
+	uint8_t ime_delay;
+	uint8_t halted;
+	uint8_t buttons;
+	uint8_t previous_buttons;
+	uint8_t stat_line;
+	uint8_t frame_ready;
+	uint16_t pixels[GB_SCREEN_W * GB_SCREEN_H] __attribute__((aligned(4)));
+} GbEmu;
+
+/* Initialises a DMG compatible machine after the real boot ROM has handed control
+ * to cartridge address 0x0100. Returns 0 when the supplied ROM cannot be executed. */
+int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size);
+
+/* Runs until the next Game Boy VBlank and returns a 160x144 PS1 BGR555 framebuffer. */
+const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons);
+
+#endif

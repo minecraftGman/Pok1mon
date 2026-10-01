@@ -11,4 +11,5 @@ psn00bsdk_add_executable(engine GPREL
 	src/main.c
 	src/disc_read.c
 	src/gb_header.c
+	src/gb_emu.c
 )

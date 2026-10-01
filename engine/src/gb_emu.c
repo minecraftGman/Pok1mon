@@ -1,0 +1,544 @@
+/* DMG Game Boy CPU, MBC3 mapper and LCD renderer.
+ *
+ * This is deliberately self contained: the PS1 frontend owns presentation and input,
+ * while this file implements the cartridge-facing hardware required by Red and Blue.
+ * Audio and link-cable emulation are not part of this first playable milestone.
+ */
+#include "gb_emu.h"
+
+#include <string.h>
+
+#define FZ 0x80
+#define FN 0x40
+#define FH 0x20
+#define FC 0x10
+
+#define REG_A(g) ((uint8_t)((g)->af >> 8))
+#define REG_F(g) ((uint8_t)((g)->af & 0xF0))
+#define SET_A(g, v) ((g)->af = (uint16_t)(((uint16_t)(v) << 8) | ((g)->af & 0x00F0)))
+#define SET_F(g, v) ((g)->af = (uint16_t)(((g)->af & 0xFF00) | ((v) & 0xF0)))
+#define REG_B(g) ((uint8_t)((g)->bc >> 8))
+#define REG_C(g) ((uint8_t)(g)->bc)
+#define SET_B(g, v) ((g)->bc = (uint16_t)(((uint16_t)(v) << 8) | ((g)->bc & 0xFF)))
+#define SET_C(g, v) ((g)->bc = (uint16_t)(((g)->bc & 0xFF00) | (v)))
+#define REG_D(g) ((uint8_t)((g)->de >> 8))
+#define REG_E(g) ((uint8_t)(g)->de)
+#define SET_D(g, v) ((g)->de = (uint16_t)(((uint16_t)(v) << 8) | ((g)->de & 0xFF)))
+#define SET_E(g, v) ((g)->de = (uint16_t)(((g)->de & 0xFF00) | (v)))
+#define REG_H(g) ((uint8_t)((g)->hl >> 8))
+#define REG_L(g) ((uint8_t)(g)->hl)
+#define SET_H(g, v) ((g)->hl = (uint16_t)(((uint16_t)(v) << 8) | ((g)->hl & 0xFF)))
+#define SET_L(g, v) ((g)->hl = (uint16_t)(((g)->hl & 0xFF00) | (v)))
+
+static uint8_t read8(GbEmu *gb, uint16_t a);
+static void write8(GbEmu *gb, uint16_t a, uint8_t v);
+
+static void write16(GbEmu *gb, uint16_t a, uint16_t v) {
+	write8(gb, a, (uint8_t)v);
+	write8(gb, (uint16_t)(a + 1), (uint8_t)(v >> 8));
+}
+
+static uint8_t joyp(GbEmu *gb) {
+	uint8_t out = (uint8_t)(0xCF | (gb->io[0] & 0x30));
+	if (!(gb->io[0] & 0x10))
+		out &= (uint8_t)~(gb->buttons & 0x0F);
+	if (!(gb->io[0] & 0x20))
+		out &= (uint8_t)~((gb->buttons >> 4) & 0x0F);
+	return out;
+}
+
+static uint8_t read8(GbEmu *gb, uint16_t a) {
+	if (a < 0x4000)
+		return a < gb->rom_size ? gb->rom[a] : 0xFF;
+	if (a < 0x8000) {
+		size_t off = (size_t)gb->rom_bank * 0x4000u + (a - 0x4000u);
+		return off < gb->rom_size ? gb->rom[off] : 0xFF;
+	}
+	if (a < 0xA000)
+		return gb->vram[a - 0x8000];
+	if (a < 0xC000) {
+		if (!gb->ram_enabled || gb->ram_bank > 3)
+			return 0xFF;
+		return gb->eram[(size_t)gb->ram_bank * 0x2000u + (a - 0xA000u)];
+	}
+	if (a < 0xE000)
+		return gb->wram[a - 0xC000];
+	if (a < 0xFE00)
+		return gb->wram[a - 0xE000];
+	if (a < 0xFEA0)
+		return gb->oam[a - 0xFE00];
+	if (a < 0xFF00)
+		return 0xFF;
+	if (a < 0xFF80) {
+		uint8_t r = (uint8_t)(a - 0xFF00);
+		if (r == 0x00) return joyp(gb);
+		if (r == 0x04) return (uint8_t)(gb->div_counter >> 8);
+		if (r == 0x41) return (uint8_t)(gb->io[r] | 0x80);
+		if (r == 0x44) return gb->io[r];
+		return gb->io[r];
+	}
+	if (a < 0xFFFF)
+		return gb->hram[a - 0xFF80];
+	return gb->io[0x7F];
+}
+
+static void write8(GbEmu *gb, uint16_t a, uint8_t v) {
+	if (a < 0x2000) {
+		gb->ram_enabled = (uint8_t)((v & 0x0F) == 0x0A);
+		return;
+	}
+	if (a < 0x4000) {
+		gb->rom_bank = (uint8_t)(v & 0x7F);
+		if (!gb->rom_bank) gb->rom_bank = 1;
+		return;
+	}
+	if (a < 0x6000) {
+		/* 0-3 select cartridge RAM.  08-0C are MBC3 RTC registers; Red/Blue
+		 * can run without wall-clock support, so they read as an unavailable bank. */
+		gb->ram_bank = v;
+		return;
+	}
+	if (a < 0x8000)
+		return; /* MBC3 RTC latch: no-op in this non-persistent runtime. */
+	if (a < 0xA000) {
+		gb->vram[a - 0x8000] = v;
+		return;
+	}
+	if (a < 0xC000) {
+		if (gb->ram_enabled && gb->ram_bank < 4)
+			gb->eram[(size_t)gb->ram_bank * 0x2000u + (a - 0xA000u)] = v;
+		return;
+	}
+	if (a < 0xE000) {
+		gb->wram[a - 0xC000] = v;
+		return;
+	}
+	if (a < 0xFE00) {
+		gb->wram[a - 0xE000] = v;
+		return;
+	}
+	if (a < 0xFEA0) {
+		gb->oam[a - 0xFE00] = v;
+		return;
+	}
+	if (a < 0xFF00)
+		return;
+	if (a < 0xFF80) {
+		uint8_t r = (uint8_t)(a - 0xFF00);
+		if (r == 0x00) {
+			gb->io[0] = (uint8_t)((gb->io[0] & 0xCF) | (v & 0x30));
+		} else if (r == 0x04) {
+			gb->div_counter = 0;
+		} else if (r == 0x44) {
+			gb->io[r] = 0;
+			gb->ppu_counter = 0;
+		} else if (r == 0x46) {
+			uint16_t src = (uint16_t)v << 8;
+			int i;
+			gb->io[r] = v;
+			for (i = 0; i < 0xA0; i++)
+				gb->oam[i] = read8(gb, (uint16_t)(src + i));
+		} else if (r == 0x41) {
+			gb->io[r] = (uint8_t)((gb->io[r] & 0x07) | (v & 0x78));
+		} else {
+			gb->io[r] = v;
+		}
+		return;
+	}
+	if (a < 0xFFFF) {
+		gb->hram[a - 0xFF80] = v;
+		return;
+	}
+	gb->io[0x7F] = v;
+}
+
+static uint8_t fetch8(GbEmu *gb) { return read8(gb, gb->pc++); }
+static uint16_t fetch16(GbEmu *gb) {
+	uint8_t lo = fetch8(gb);
+	return (uint16_t)(lo | ((uint16_t)fetch8(gb) << 8));
+}
+static void push16(GbEmu *gb, uint16_t v) {
+	write8(gb, --gb->sp, (uint8_t)(v >> 8));
+	write8(gb, --gb->sp, (uint8_t)v);
+}
+static uint16_t pop16(GbEmu *gb) {
+	uint8_t lo = read8(gb, gb->sp++);
+	return (uint16_t)(lo | ((uint16_t)read8(gb, gb->sp++) << 8));
+}
+
+static uint8_t get_r(GbEmu *gb, int r) {
+	switch (r) {
+	case 0: return REG_B(gb); case 1: return REG_C(gb); case 2: return REG_D(gb);
+	case 3: return REG_E(gb); case 4: return REG_H(gb); case 5: return REG_L(gb);
+	case 6: return read8(gb, gb->hl); default: return REG_A(gb);
+	}
+}
+static void set_r(GbEmu *gb, int r, uint8_t v) {
+	switch (r) {
+	case 0: SET_B(gb, v); break; case 1: SET_C(gb, v); break;
+	case 2: SET_D(gb, v); break; case 3: SET_E(gb, v); break;
+	case 4: SET_H(gb, v); break; case 5: SET_L(gb, v); break;
+	case 6: write8(gb, gb->hl, v); break; default: SET_A(gb, v); break;
+	}
+}
+
+static uint8_t inc8(GbEmu *gb, uint8_t a) {
+	uint8_t v = (uint8_t)(a + 1);
+	uint8_t f = (uint8_t)(REG_F(gb) & FC);
+	if (!v) f |= FZ;
+	if ((a & 0x0F) == 0x0F) f |= FH;
+	SET_F(gb, f);
+	return v;
+}
+static uint8_t dec8(GbEmu *gb, uint8_t a) {
+	uint8_t v = (uint8_t)(a - 1);
+	uint8_t f = (uint8_t)((REG_F(gb) & FC) | FN);
+	if (!v) f |= FZ;
+	if ((a & 0x0F) == 0) f |= FH;
+	SET_F(gb, f);
+	return v;
+}
+static void add_a(GbEmu *gb, uint8_t v, uint8_t carry) {
+	uint8_t a = REG_A(gb);
+	uint16_t n = (uint16_t)a + v + carry;
+	uint8_t f = 0;
+	if (!(uint8_t)n) f |= FZ;
+	if (((a & 15) + (v & 15) + carry) > 15) f |= FH;
+	if (n > 255) f |= FC;
+	SET_A(gb, (uint8_t)n); SET_F(gb, f);
+}
+static void sub_a(GbEmu *gb, uint8_t v, uint8_t carry, int store) {
+	uint8_t a = REG_A(gb);
+	uint16_t sub = (uint16_t)v + carry;
+	uint8_t out = (uint8_t)(a - sub);
+	uint8_t f = FN;
+	if (!out) f |= FZ;
+	if ((a & 15) < ((v & 15) + carry)) f |= FH;
+	if (a < sub) f |= FC;
+	if (store) SET_A(gb, out);
+	SET_F(gb, f);
+}
+static void and_a(GbEmu *gb, uint8_t v) { uint8_t a = (uint8_t)(REG_A(gb) & v); SET_A(gb, a); SET_F(gb, (uint8_t)(a ? FH : FZ | FH)); }
+static void xor_a(GbEmu *gb, uint8_t v) { uint8_t a = (uint8_t)(REG_A(gb) ^ v); SET_A(gb, a); SET_F(gb, a ? 0 : FZ); }
+static void or_a(GbEmu *gb, uint8_t v) { uint8_t a = (uint8_t)(REG_A(gb) | v); SET_A(gb, a); SET_F(gb, a ? 0 : FZ); }
+static void add_hl(GbEmu *gb, uint16_t v) {
+	uint32_t n = (uint32_t)gb->hl + v;
+	uint8_t f = (uint8_t)(REG_F(gb) & FZ);
+	if (((gb->hl & 0x0FFF) + (v & 0x0FFF)) > 0x0FFF) f |= FH;
+	if (n > 0xFFFF) f |= FC;
+	gb->hl = (uint16_t)n; SET_F(gb, f);
+}
+static void add_sp_signed(GbEmu *gb, int8_t d, int set_hl) {
+	uint16_t sp = gb->sp;
+	uint16_t n = (uint16_t)(sp + d);
+	uint8_t u = (uint8_t)d;
+	uint8_t f = 0;
+	if (((sp & 0x0F) + (u & 0x0F)) > 0x0F) f |= FH;
+	if (((sp & 0xFF) + u) > 0xFF) f |= FC;
+	if (set_hl) gb->hl = n; else gb->sp = n;
+	SET_F(gb, f);
+}
+
+static int cond(GbEmu *gb, int n) {
+	uint8_t f = REG_F(gb);
+	switch (n) { case 0: return !(f & FZ); case 1: return f & FZ; case 2: return !(f & FC); default: return f & FC; }
+}
+
+static int cb_step(GbEmu *gb) {
+	uint8_t op = fetch8(gb), v = get_r(gb, op & 7), f = 0;
+	int r = op & 7, group = op >> 6, bit = (op >> 3) & 7;
+	if (group == 0) {
+		switch ((op >> 3) & 7) {
+		case 0: f = (uint8_t)(v >> 7); v = (uint8_t)((v << 1) | f); break; /* RLC */
+		case 1: f = (uint8_t)(v & 1); v = (uint8_t)((v >> 1) | (f << 7)); break; /* RRC */
+		case 2: { uint8_t c = (uint8_t)((REG_F(gb) & FC) != 0); f = (uint8_t)(v >> 7); v = (uint8_t)((v << 1) | c); break; }
+		case 3: { uint8_t c = (uint8_t)((REG_F(gb) & FC) != 0); f = (uint8_t)(v & 1); v = (uint8_t)((v >> 1) | (c << 7)); break; }
+		case 4: f = (uint8_t)(v >> 7); v <<= 1; break; /* SLA */
+		case 5: f = (uint8_t)(v & 1); v = (uint8_t)((v >> 1) | (v & 0x80)); break; /* SRA */
+		case 6: v = (uint8_t)((v << 4) | (v >> 4)); break; /* SWAP */
+		default: f = (uint8_t)(v & 1); v >>= 1; break; /* SRL */
+		}
+		if (!v) f |= FZ;
+		if (f & 1) f = (uint8_t)((f & FZ) | FC);
+		else f &= FZ;
+		SET_F(gb, f); set_r(gb, r, v);
+		return r == 6 ? 16 : 8;
+	}
+	if (group == 1) {
+		f = (uint8_t)((REG_F(gb) & FC) | FH);
+		if (!(v & (1u << bit))) f |= FZ;
+		SET_F(gb, f); return r == 6 ? 12 : 8;
+	}
+	if (group == 2) v &= (uint8_t)~(1u << bit); else v |= (uint8_t)(1u << bit);
+	set_r(gb, r, v); return r == 6 ? 16 : 8;
+}
+
+static int step(GbEmu *gb) {
+	uint8_t op, v;
+	uint16_t nn;
+	int r, cycles = 4;
+	uint8_t pending = (uint8_t)(gb->io[0x0F] & gb->io[0x7F] & 0x1F);
+
+	if (gb->ime_delay) {
+		if (!--gb->ime_delay) gb->ime = 1;
+	}
+	if (pending) gb->halted = 0;
+	if (gb->ime && pending) {
+		int n;
+		for (n = 0; n < 5; n++) if (pending & (1u << n)) break;
+		gb->ime = 0; gb->io[0x0F] &= (uint8_t)~(1u << n);
+		push16(gb, gb->pc); gb->pc = (uint16_t)(0x40 + n * 8);
+		return 20;
+	}
+	if (gb->halted) return 4;
+
+	op = fetch8(gb);
+	if (op >= 0x40 && op <= 0x7F) {
+		if (op == 0x76) { gb->halted = 1; return 4; }
+		set_r(gb, (op >> 3) & 7, get_r(gb, op & 7));
+		return (((op >> 3) & 7) == 6 || (op & 7) == 6) ? 8 : 4;
+	}
+	if (op >= 0x80 && op <= 0xBF) {
+		v = get_r(gb, op & 7);
+		switch ((op >> 3) & 7) {
+		case 0: add_a(gb, v, 0); break; case 1: add_a(gb, v, (uint8_t)((REG_F(gb) & FC) != 0)); break;
+		case 2: sub_a(gb, v, 0, 1); break; case 3: sub_a(gb, v, (uint8_t)((REG_F(gb) & FC) != 0), 1); break;
+		case 4: and_a(gb, v); break; case 5: xor_a(gb, v); break; case 6: or_a(gb, v); break; default: sub_a(gb, v, 0, 0); break;
+		}
+		return (op & 7) == 6 ? 8 : 4;
+	}
+	if ((op & 0xC7) == 0x04) { r = (op >> 3) & 7; set_r(gb, r, inc8(gb, get_r(gb, r))); return r == 6 ? 12 : 4; }
+	if ((op & 0xC7) == 0x05) { r = (op >> 3) & 7; set_r(gb, r, dec8(gb, get_r(gb, r))); return r == 6 ? 12 : 4; }
+	if ((op & 0xC7) == 0x06) { r = (op >> 3) & 7; set_r(gb, r, fetch8(gb)); return r == 6 ? 12 : 8; }
+	if ((op & 0xCF) == 0x01) { nn = fetch16(gb); switch ((op >> 4) & 3) { case 0: gb->bc=nn; break; case 1: gb->de=nn; break; case 2: gb->hl=nn; break; default: gb->sp=nn; break; } return 12; }
+	if ((op & 0xCF) == 0x03) { switch ((op >> 4) & 3) { case 0: gb->bc++; break; case 1: gb->de++; break; case 2: gb->hl++; break; default: gb->sp++; break; } return 8; }
+	if ((op & 0xCF) == 0x0B) { switch ((op >> 4) & 3) { case 0: gb->bc--; break; case 1: gb->de--; break; case 2: gb->hl--; break; default: gb->sp--; break; } return 8; }
+	if ((op & 0xCF) == 0x09) { switch ((op >> 4) & 3) { case 0: nn=gb->bc; break; case 1: nn=gb->de; break; case 2: nn=gb->hl; break; default: nn=gb->sp; break; } add_hl(gb, nn); return 8; }
+
+	switch (op) {
+	case 0x00: break;
+	case 0x02: write8(gb, gb->bc, REG_A(gb)); cycles=8; break;
+	case 0x0A: SET_A(gb, read8(gb, gb->bc)); cycles=8; break;
+	case 0x07: v=REG_A(gb); SET_A(gb,(uint8_t)((v<<1)|(v>>7))); SET_F(gb,(v&0x80)?FC:0); break;
+	case 0x08: nn=fetch16(gb); write16(gb,nn,gb->sp); cycles=20; break;
+	case 0x0F: v=REG_A(gb); SET_A(gb,(uint8_t)((v>>1)|(v<<7))); SET_F(gb,(v&1)?FC:0); break;
+	case 0x10: fetch8(gb); gb->halted=1; cycles=4; break;
+	case 0x12: write8(gb,gb->de,REG_A(gb)); cycles=8; break;
+	case 0x1A: SET_A(gb,read8(gb,gb->de)); cycles=8; break;
+	case 0x17: v=REG_A(gb); { uint8_t c=(uint8_t)((REG_F(gb)&FC)!=0); SET_A(gb,(uint8_t)((v<<1)|c)); SET_F(gb,(v&0x80)?FC:0); } break;
+	case 0x18: gb->pc=(uint16_t)(gb->pc+(int8_t)fetch8(gb)); cycles=12; break;
+	case 0x1F: v=REG_A(gb); { uint8_t c=(uint8_t)((REG_F(gb)&FC)!=0); SET_A(gb,(uint8_t)((v>>1)|(c<<7))); SET_F(gb,(v&1)?FC:0); } break;
+	case 0x20: v=fetch8(gb); if (cond(gb,0)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
+	case 0x22: write8(gb,gb->hl++,REG_A(gb)); cycles=8; break;
+	case 0x27: { uint8_t a=REG_A(gb), f=REG_F(gb), adj=0, c=f&FC; if (!(f&FN)) { if ((f&FH)||(a&15)>9) adj|=6; if (c||a>0x99) {adj|=0x60;c=FC;} a=(uint8_t)(a+adj); } else { if(f&FH)adj|=6; if(c)adj|=0x60; a=(uint8_t)(a-adj); } f=(uint8_t)((f&FN)|c); if(!a)f|=FZ; SET_A(gb,a);SET_F(gb,f); } break;
+	case 0x28: v=fetch8(gb); if (cond(gb,1)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
+	case 0x2A: SET_A(gb,read8(gb,gb->hl++)); cycles=8; break;
+	case 0x2F: SET_A(gb,(uint8_t)~REG_A(gb)); SET_F(gb,(uint8_t)(REG_F(gb)|FN|FH)); break;
+	case 0x30: v=fetch8(gb); if (cond(gb,2)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
+	case 0x32: write8(gb,gb->hl--,REG_A(gb)); cycles=8; break;
+	case 0x37: SET_F(gb,(uint8_t)((REG_F(gb)&FZ)|FC)); break;
+	case 0x38: v=fetch8(gb); if (cond(gb,3)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
+	case 0x3A: SET_A(gb,read8(gb,gb->hl--)); cycles=8; break;
+	case 0x3F: SET_F(gb,(uint8_t)((REG_F(gb)&FZ)|((REG_F(gb)&FC)?0:FC))); break;
+	case 0xC0: if(cond(gb,0)){gb->pc=pop16(gb);cycles=20;} else cycles=8; break;
+	case 0xC1: gb->bc=pop16(gb); cycles=12; break;
+	case 0xC2: nn=fetch16(gb); if(cond(gb,0)){gb->pc=nn;cycles=16;} else cycles=12; break;
+	case 0xC3: gb->pc=fetch16(gb); cycles=16; break;
+	case 0xC4: nn=fetch16(gb); if(cond(gb,0)){push16(gb,gb->pc);gb->pc=nn;cycles=24;} else cycles=12; break;
+	case 0xC5: push16(gb,gb->bc); cycles=16; break;
+	case 0xC6: add_a(gb,fetch8(gb),0); cycles=8; break;
+	case 0xC7: push16(gb,gb->pc);gb->pc=0x00;cycles=16;break;
+	case 0xC8: if(cond(gb,1)){gb->pc=pop16(gb);cycles=20;} else cycles=8; break;
+	case 0xC9: gb->pc=pop16(gb);cycles=16;break;
+	case 0xCA: nn=fetch16(gb);if(cond(gb,1)){gb->pc=nn;cycles=16;}else cycles=12;break;
+	case 0xCB: return cb_step(gb);
+	case 0xCC: nn=fetch16(gb);if(cond(gb,1)){push16(gb,gb->pc);gb->pc=nn;cycles=24;}else cycles=12;break;
+	case 0xCD: nn=fetch16(gb);push16(gb,gb->pc);gb->pc=nn;cycles=24;break;
+	case 0xCE: add_a(gb,fetch8(gb),(uint8_t)((REG_F(gb)&FC)!=0));cycles=8;break;
+	case 0xCF: push16(gb,gb->pc);gb->pc=0x08;cycles=16;break;
+	case 0xD0: if(cond(gb,2)){gb->pc=pop16(gb);cycles=20;}else cycles=8;break;
+	case 0xD1: gb->de=pop16(gb);cycles=12;break;
+	case 0xD2: nn=fetch16(gb);if(cond(gb,2)){gb->pc=nn;cycles=16;}else cycles=12;break;
+	case 0xD4: nn=fetch16(gb);if(cond(gb,2)){push16(gb,gb->pc);gb->pc=nn;cycles=24;}else cycles=12;break;
+	case 0xD5: push16(gb,gb->de);cycles=16;break;
+	case 0xD6: sub_a(gb,fetch8(gb),0,1);cycles=8;break;
+	case 0xD7: push16(gb,gb->pc);gb->pc=0x10;cycles=16;break;
+	case 0xD8: if(cond(gb,3)){gb->pc=pop16(gb);cycles=20;}else cycles=8;break;
+	case 0xD9: gb->pc=pop16(gb);gb->ime=1;gb->ime_delay=0;cycles=16;break;
+	case 0xDA: nn=fetch16(gb);if(cond(gb,3)){gb->pc=nn;cycles=16;}else cycles=12;break;
+	case 0xDC: nn=fetch16(gb);if(cond(gb,3)){push16(gb,gb->pc);gb->pc=nn;cycles=24;}else cycles=12;break;
+	case 0xDE: sub_a(gb,fetch8(gb),(uint8_t)((REG_F(gb)&FC)!=0),1);cycles=8;break;
+	case 0xDF: push16(gb,gb->pc);gb->pc=0x18;cycles=16;break;
+	case 0xE0: write8(gb,(uint16_t)(0xFF00+fetch8(gb)),REG_A(gb));cycles=12;break;
+	case 0xE1: gb->hl=pop16(gb);cycles=12;break;
+	case 0xE2: write8(gb,(uint16_t)(0xFF00+REG_C(gb)),REG_A(gb));cycles=8;break;
+	case 0xE5: push16(gb,gb->hl);cycles=16;break;
+	case 0xE6: and_a(gb,fetch8(gb));cycles=8;break;
+	case 0xE7: push16(gb,gb->pc);gb->pc=0x20;cycles=16;break;
+	case 0xE8: add_sp_signed(gb,(int8_t)fetch8(gb),0);cycles=16;break;
+	case 0xE9: gb->pc=gb->hl;cycles=4;break;
+	case 0xEA: nn=fetch16(gb);write8(gb,nn,REG_A(gb));cycles=16;break;
+	case 0xEE: xor_a(gb,fetch8(gb));cycles=8;break;
+	case 0xEF: push16(gb,gb->pc);gb->pc=0x28;cycles=16;break;
+	case 0xF0: SET_A(gb,read8(gb,(uint16_t)(0xFF00+fetch8(gb))));cycles=12;break;
+	case 0xF1: gb->af=(uint16_t)(pop16(gb)&0xFFF0);cycles=12;break;
+	case 0xF2: SET_A(gb,read8(gb,(uint16_t)(0xFF00+REG_C(gb))));cycles=8;break;
+	case 0xF3: gb->ime=0;gb->ime_delay=0;break;
+	case 0xF5: push16(gb,gb->af);cycles=16;break;
+	case 0xF6: or_a(gb,fetch8(gb));cycles=8;break;
+	case 0xF7: push16(gb,gb->pc);gb->pc=0x30;cycles=16;break;
+	case 0xF8: add_sp_signed(gb,(int8_t)fetch8(gb),1);cycles=12;break;
+	case 0xF9: gb->sp=gb->hl;cycles=8;break;
+	case 0xFA: nn=fetch16(gb);SET_A(gb,read8(gb,nn));cycles=16;break;
+	case 0xFB: gb->ime_delay=2;break;
+	case 0xFE: sub_a(gb,fetch8(gb),0,0);cycles=8;break;
+	case 0xFF: push16(gb,gb->pc);gb->pc=0x38;cycles=16;break;
+	default:
+		/* Undocumented opcodes are treated as one-byte NOPs on the DMG. */
+		break;
+	}
+	return cycles;
+}
+
+static uint16_t shade(uint8_t p, uint8_t color) {
+	static const uint16_t mono[4] = { 0x7FFF, 0x56B5, 0x2D6B, 0x0000 };
+	return mono[(p >> (color * 2)) & 3];
+}
+
+static uint8_t tile_pixel(GbEmu *gb, int base, int tile, int x, int y) {
+	int addr;
+	uint8_t lo, hi;
+	if (base == 0x0000)
+		addr = (int)(int8_t)tile * 16 + 0x1000;
+	else
+		addr = tile * 16;
+	lo = gb->vram[addr + y * 2];
+	hi = gb->vram[addr + y * 2 + 1];
+	return (uint8_t)(((hi >> (7 - x)) & 1) << 1 | ((lo >> (7 - x)) & 1));
+}
+
+static void render(GbEmu *gb) {
+	int x, y, i;
+	uint8_t lcdc = gb->io[0x40];
+	if (!(lcdc & 0x80)) {
+		for (i = 0; i < GB_SCREEN_W * GB_SCREEN_H; i++) gb->pixels[i] = 0x7FFF;
+		return;
+	}
+	for (y = 0; y < GB_SCREEN_H; y++) {
+		int sprite_indices[10], sprite_count = 0;
+		for (i = 0; i < 40 && sprite_count < 10; i++) {
+			int sy = (int)gb->oam[i * 4] - 16;
+			int h = (lcdc & 4) ? 16 : 8;
+			if (y >= sy && y < sy + h) sprite_indices[sprite_count++] = i;
+		}
+		for (x = 0; x < GB_SCREEN_W; x++) {
+			uint8_t c = 0;
+			if (lcdc & 1) {
+				int sx = (x + gb->io[0x43]) & 255;
+				int sy = (y + gb->io[0x42]) & 255;
+				int map = (lcdc & 8) ? 0x1C00 : 0x1800;
+				int base = (lcdc & 0x10) ? 0x0800 : 0x0000;
+				if ((lcdc & 0x20) && y >= gb->io[0x4A] && x >= (int)gb->io[0x4B] - 7) {
+					sx = x - ((int)gb->io[0x4B] - 7);
+					sy = y - gb->io[0x4A];
+					map = (lcdc & 0x40) ? 0x1C00 : 0x1800;
+				}
+				c = tile_pixel(gb, base, gb->vram[map + ((sy >> 3) * 32) + (sx >> 3)], sx & 7, sy & 7);
+			}
+			gb->pixels[y * GB_SCREEN_W + x] = shade(gb->io[0x47], c);
+			/* Work backwards so lower OAM indices (higher DMG priority) win. */
+			for (i = sprite_count - 1; i >= 0; i--) {
+				int n = sprite_indices[i], off = n * 4;
+				int sx = (int)gb->oam[off + 1] - 8;
+				int sy = (int)gb->oam[off] - 16;
+				uint8_t flags = gb->oam[off + 3];
+				int dx = x - sx, dy = y - sy, tile = gb->oam[off + 2];
+				uint8_t sc;
+				if (dx < 0 || dx >= 8) continue;
+				if (lcdc & 4) tile &= 0xFE;
+				if (flags & 0x20) dx = 7 - dx;
+				if (flags & 0x40) dy = ((lcdc & 4) ? 15 : 7) - dy;
+				if (dy >= 8) { tile++; dy -= 8; }
+				sc = tile_pixel(gb, 0x0800, tile, dx, dy);
+				if (sc && (!(flags & 0x80) || !c))
+					gb->pixels[y * GB_SCREEN_W + x] = shade(gb->io[(flags & 0x10) ? 0x49 : 0x48], sc);
+			}
+		}
+	}
+}
+
+static void update_stat(GbEmu *gb) {
+	uint8_t stat = (uint8_t)(gb->io[0x41] & 0x78);
+	uint8_t mode;
+	uint8_t line;
+	if (!(gb->io[0x40] & 0x80)) mode = 0;
+	else if (gb->io[0x44] >= 144) mode = 1;
+	else if (gb->ppu_counter < 80) mode = 2;
+	else if (gb->ppu_counter < 252) mode = 3;
+	else mode = 0;
+	if (gb->io[0x44] == gb->io[0x45]) stat |= 4;
+	stat |= mode;
+	gb->io[0x41] = stat;
+	line = (uint8_t)(((mode == 0) && (stat & 8)) || ((mode == 1) && (stat & 0x10)) ||
+		((mode == 2) && (stat & 0x20)) || ((stat & 4) && (stat & 0x40)));
+	if (line && !gb->stat_line) gb->io[0x0F] |= 2;
+	gb->stat_line = line;
+}
+
+static void tick(GbEmu *gb, int cycles) {
+	int period;
+	gb->div_counter = (uint16_t)(gb->div_counter + cycles);
+	if (gb->io[0x07] & 4) {
+		static const int periods[4] = {1024, 16, 64, 256};
+		period = periods[gb->io[0x07] & 3];
+		gb->timer_counter = (uint16_t)(gb->timer_counter + cycles);
+		while (gb->timer_counter >= period) {
+			gb->timer_counter = (uint16_t)(gb->timer_counter - period);
+			if (++gb->io[0x05] == 0) { gb->io[0x05] = gb->io[0x06]; gb->io[0x0F] |= 4; }
+		}
+	}
+	if (!(gb->io[0x40] & 0x80)) {
+		gb->io[0x44] = 0; gb->ppu_counter = 0; update_stat(gb); return;
+	}
+	gb->ppu_counter = (uint16_t)(gb->ppu_counter + cycles);
+	while (gb->ppu_counter >= 456) {
+		gb->ppu_counter = (uint16_t)(gb->ppu_counter - 456);
+		if (++gb->io[0x44] == 144) {
+			gb->io[0x0F] |= 1;
+			render(gb);
+			gb->frame_ready = 1;
+		} else if (gb->io[0x44] > 153) {
+			gb->io[0x44] = 0;
+		}
+	}
+	update_stat(gb);
+}
+
+int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
+	if (!gb || !rom || rom_size < 0x150) return -1;
+	memset(gb, 0, sizeof(*gb));
+	gb->rom = rom; gb->rom_size = rom_size; gb->rom_bank = 1;
+	/* State left by the monochrome boot ROM immediately before cartridge entry. */
+	gb->af = 0x01B0; gb->bc = 0x0013; gb->de = 0x00D8; gb->hl = 0x014D;
+	gb->sp = 0xFFFE; gb->pc = 0x0100;
+	gb->io[0x00] = 0xCF; gb->io[0x05] = 0x00; gb->io[0x06] = 0x00; gb->io[0x07] = 0x00;
+	gb->io[0x10] = 0x80; gb->io[0x11] = 0xBF; gb->io[0x12] = 0xF3; gb->io[0x14] = 0xBF;
+	gb->io[0x16] = 0x3F; gb->io[0x19] = 0xBF; gb->io[0x1A] = 0x7F; gb->io[0x1C] = 0x9F;
+	gb->io[0x1E] = 0xBF; gb->io[0x20] = 0xFF; gb->io[0x23] = 0xBF; gb->io[0x24] = 0x77;
+	gb->io[0x25] = 0xF3; gb->io[0x26] = 0xF1;
+	gb->io[0x40] = 0x91; gb->io[0x41] = 0x85; gb->io[0x44] = 0; gb->io[0x47] = 0xFC;
+	gb->io[0x48] = 0xFF; gb->io[0x49] = 0xFF; gb->io[0x4A] = 0; gb->io[0x4B] = 0;
+	render(gb);
+	return 0;
+}
+
+const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
+	if (buttons != gb->previous_buttons) {
+		gb->io[0x0F] |= 0x10;
+		gb->previous_buttons = buttons;
+	}
+	gb->buttons = buttons;
+	gb->frame_ready = 0;
+	while (!gb->frame_ready) tick(gb, step(gb));
+	return gb->pixels;
+}

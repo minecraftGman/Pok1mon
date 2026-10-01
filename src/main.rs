@@ -23,6 +23,8 @@ struct App {
     info: Option<rom::RomInfo>,
     engine_override: Option<PathBuf>, // developer option
     out_dir: Option<PathBuf>,
+    /// Export the embedded PS-X program as a companion developer file.
+    export_engine_exe: bool,
     license: Option<PathBuf>,
     log: Vec<String>,
     rx: Option<Receiver<Msg>>,
@@ -37,6 +39,7 @@ impl Default for App {
             info: None,
             engine_override: None,
             out_dir: None,
+            export_engine_exe: false,
             license: None,
             log: Vec::new(),
             rx: None,
@@ -83,6 +86,7 @@ impl App {
             engine,
             out_dir,
             license: self.license.clone(),
+            export_engine_exe: self.export_engine_exe,
         };
         let (tx, rx) = channel();
         self.rx = Some(rx);
@@ -182,6 +186,9 @@ impl eframe::App for App {
                 path_label(ui, &self.out_dir, "not set");
             });
 
+            ui.checkbox(&mut self.export_engine_exe, "Also export PS-X ENGINE.EXE");
+            ui.label(RichText::new("Writes pokemon_<color>_ps1_engine.exe beside the BIN/CUE. It is a PS1 executable and still needs the disc image for GAME.GB.").small().weak());
+
             ui.collapsing("Advanced", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Engine override (developers):");
@@ -232,8 +239,9 @@ impl eframe::App for App {
     }
 }
 
-/// Headless mode: `pkmn-ps1-builder --cli <rom.gb> <output-dir>`. Returns the process exit code.
-fn cli(rom_path: &str, out_dir: &str) -> i32 {
+/// Headless mode: `pkmn-ps1-builder --cli <rom.gb> <output-dir> [--engine-exe]`.
+/// Returns the process exit code.
+fn cli(rom_path: &str, out_dir: &str, export_engine_exe: bool) -> i32 {
     let data = match std::fs::read(rom_path) {
         Ok(d) => d,
         Err(e) => {
@@ -260,6 +268,7 @@ fn cli(rom_path: &str, out_dir: &str) -> i32 {
         engine: engine.to_vec(),
         out_dir: out_dir.into(),
         license: None,
+        export_engine_exe,
     };
     match build::run(&req, &mut |l| println!("{l}")) {
         Ok(cue) => {
@@ -276,11 +285,12 @@ fn cli(rom_path: &str, out_dir: &str) -> i32 {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--cli") {
-        if args.len() != 3 {
-            eprintln!("usage: pkmn-ps1-builder --cli <rom.gb> <output-dir>");
+        let export_engine_exe = args.get(3).map(String::as_str) == Some("--engine-exe");
+        if !(args.len() == 3 || (args.len() == 4 && export_engine_exe)) {
+            eprintln!("usage: pkmn-ps1-builder --cli <rom.gb> <output-dir> [--engine-exe]");
             std::process::exit(64);
         }
-        std::process::exit(cli(&args[1], &args[2]));
+        std::process::exit(cli(&args[1], &args[2], export_engine_exe));
     }
 
     let mut app = App::default();

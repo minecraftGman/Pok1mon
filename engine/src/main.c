@@ -1,21 +1,40 @@
 /*
- * Pokemon Red/Blue for PlayStation - engine, milestone 0 (boot + ROM detection).
+ * Pokemon Red/Blue for PlayStation - PS1 frontend for the DMG runtime.
  *
  * The disc built by pkmn-ps1-builder contains the user's own ROM as \GAME.GB.
- * This program reads it, checks the header, and shows which version it found
- * (red screen = Red, blue screen = Blue). No game data is compiled in.
+ * This program loads and validates it, runs the Game Boy core, and presents its
+ * framebuffer on the PS1. No game data is compiled into the executable.
  */
 
 #include <stdint.h>
 #include <psxgpu.h>
+#include <psxpad.h>
 
 #include "disc_read.h"
+#include "gb_emu.h"
 #include "gb_header.h"
 
 #define SCREEN_W 320
 #define SCREEN_H 240
 #define OT_LEN   8
 #define BUF_LEN  4096
+/* Double-buffered display occupies x=0..319. Keep the 160x144 16-bit Game
+ * Boy texture beside it in otherwise unused VRAM. */
+#define GB_TEX_X 320
+#define GB_TEX_Y 0
+
+/* libpad's digital-pad bit layout. These numeric masks avoid any dependency on
+ * SDK-specific shorthand names while PadRead() supplies the standard value. */
+#define PAD_SELECT 0x0100
+#define PAD_START  0x0800
+#define PAD_UP     0x0010
+#define PAD_RIGHT  0x0020
+#define PAD_DOWN   0x0040
+#define PAD_LEFT   0x0080
+#define PAD_TRI    0x1000
+#define PAD_CIR    0x2000
+#define PAD_CROSS  0x4000
+#define PAD_SQR    0x8000
 
 typedef struct {
 	DISPENV  disp;
@@ -75,6 +94,52 @@ static void screen_flip(void) {
 	ClearOTagR(disp->ot, OT_LEN);
 }
 
+/* Upload one Game Boy frame and present it scaled from 160x144 to the PS1's
+ * 320x240 display. The whole source image is a single 16-bit texture, so
+ * gameplay costs one GPU primitive per frame rather than one per pixel. */
+static void screen_game(const uint16_t *pixels) {
+	RECT texture = { GB_TEX_X, GB_TEX_Y, GB_SCREEN_W, GB_SCREEN_H };
+	Frame *f = &screen.frames[screen.cur];
+	/* A textured quad carries its own texture-page field. SPRT primitives do
+	 * not, which would otherwise leave the display using the font's page. */
+	POLY_FT4 *quad = (POLY_FT4 *)screen.next;
+
+	LoadImage(&texture, (uint32_t *)pixels);
+	setPolyFT4(quad);
+	setRGB0(quad, 128, 128, 128);
+	setXY0(quad, 0, 0);
+	setXY1(quad, SCREEN_W, 0);
+	setXY2(quad, 0, SCREEN_H);
+	setXY3(quad, SCREEN_W, SCREEN_H);
+	setUV0(quad, 0, 0);
+	setUV1(quad, GB_SCREEN_W - 1, 0);
+	setUV2(quad, 0, GB_SCREEN_H - 1);
+	setUV3(quad, GB_SCREEN_W - 1, GB_SCREEN_H - 1);
+	setTPage(quad, getTPage(2, 0, GB_TEX_X, GB_TEX_Y));
+	addPrim(&f->ot[0], quad);
+	screen.next += sizeof(*quad);
+	screen_flip();
+}
+
+static uint8_t game_buttons(uint16_t pad) {
+	/* libpad uses active-low bits: PadRead() reports a cleared bit for every
+	 * pressed button. Convert that representation before mapping it to the
+	 * Game Boy's active-high input state. */
+	uint16_t pressed = (uint16_t)~pad;
+	uint8_t out = 0;
+	if (pressed & PAD_RIGHT)  out |= GB_BTN_RIGHT;
+	if (pressed & PAD_LEFT)   out |= GB_BTN_LEFT;
+	if (pressed & PAD_UP)     out |= GB_BTN_UP;
+	if (pressed & PAD_DOWN)   out |= GB_BTN_DOWN;
+	/* Cross is A and Circle is B; Square/Triangle duplicate them for common
+	 * controller layouts. */
+	if (pressed & (PAD_CROSS | PAD_SQR)) out |= GB_BTN_A;
+	if (pressed & (PAD_CIR | PAD_TRI))   out |= GB_BTN_B;
+	if (pressed & PAD_SELECT) out |= GB_BTN_SELECT;
+	if (pressed & PAD_START)  out |= GB_BTN_START;
+	return out;
+}
+
 /* Draws the current text once on both buffers so it is visible immediately. */
 static void show(const char *l1, const char *l2, const char *l3, const char *l4) {
 	for (int i = 0; i < 2; i++) {
@@ -125,8 +190,23 @@ int main(int argc, const char **argv) {
 		screen_set_bg(0, 0, 120);
 
 	const char *banks = (h.rom_banks == 64) ? "64 banks" : "unexpected bank count";
+	show(gb_version_name(h.version), "ROM loaded from disc", banks, "Starting game...");
 
-	show(gb_version_name(h.version), "ROM loaded from disc", banks, "header ok");
-	hang();
+	GbEmu game;
+	if (gb_emu_init(&game, rom_buf, size) != 0) {
+		screen_set_bg(96, 0, 96);
+		show("Could not start Game Boy runtime", "ROM initialisation failed", "", "");
+		hang();
+	}
+
+	/* The controller is sampled once per Game Boy frame. Game Boy VBlank is
+	 * nearly 60 Hz, so screen_game's VSync also supplies stable pacing. */
+	PadInit(0);
+	screen_set_bg(0, 0, 0);
+	for (;;) {
+		uint16_t pad = PadRead(0);
+		const uint16_t *pixels = gb_emu_run_frame(&game, game_buttons(pad));
+		screen_game(pixels);
+	}
 	return 0;
 }
