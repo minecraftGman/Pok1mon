@@ -190,27 +190,25 @@ static void hex_at(char *out, int offset, uint16_t value, int digits) {
  * screen indefinitely. */
 static void report_blank_game_boy_video(const GbEmu *game) {
 	char cpu[] = "PC 0000 PREV 0000 OP 00";
-	char rst[] = "RST 0000 TO 0000 N 0000";
-	char state[] = "SP 0000 IE 00 IF 00 I0H0";
-	/* The current PC alone cannot tell whether $0038 is a normal restart
-	 * vector, a bad jump, or a bad return.  Show the previous instruction plus
-	 * the last RST $38 origin and its pushed return address. */
+	char entry[] = "ENTRY 0000 OP 00 RST 0000";
+	char rst_state[] = "TO 0000 N 0000 SP 0000";
+	/* The latest RST $38 event becomes $0038 -> $0039 in a recursive vector.
+	 * Show both the predecessor that first entered $0038 and the immutable
+	 * first RST event, so bad jumps/returns and explicit RSTs are distinguishable. */
 	hex_at(cpu, 3, game->pc, 4);
 	hex_at(cpu, 13, game->last_pc, 4);
 	hex_at(cpu, 21, game->last_opcode, 2);
-	hex_at(rst, 4, game->rst38_source_pc, 4);
-	hex_at(rst, 12, game->rst38_return_pc, 4);
-	hex_at(rst, 19, game->rst38_count, 4);
-	hex_at(state, 3, game->sp, 4);
-	hex_at(state, 11, game->io[0x7F], 2);
-	hex_at(state, 17, game->io[0x0F], 2);
-	hex_at(state, 21, game->ime, 1);
-	hex_at(state, 24, game->halted, 1);
+	hex_at(entry, 6, game->vector38_entry_prev_pc, 4);
+	hex_at(entry, 14, game->vector38_entry_prev_opcode, 2);
+	hex_at(entry, 21, game->rst38_first_source_pc, 4);
+	hex_at(rst_state, 3, game->rst38_first_return_pc, 4);
+	hex_at(rst_state, 10, game->rst38_count, 4);
+	hex_at(rst_state, 18, game->sp, 4);
 	screen_set_bg(96, 0, 96);
 	/* Rebuild the text every display cycle. A one-time text submission would
 	 * alternate with the cleared half of the double buffer and be hard to read. */
 	for (;;)
-		show("Game Boy startup stayed blank", cpu, rst, state);
+		show("Game Boy startup stayed blank", cpu, entry, rst_state);
 }
 
 static void report_game_boy_fault(const GbEmu *game) {

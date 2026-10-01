@@ -51,6 +51,17 @@ typedef struct {
 	 * than being reported as an invalid opcode. */
 	uint16_t last_pc;
 	uint8_t last_opcode;
+	/* Capture the predecessor of the first instruction fetched at $0038. This
+	 * distinguishes a direct jump/call/return from an explicit RST $38. */
+	uint8_t vector38_entry_seen;
+	uint16_t vector38_entry_prev_pc;
+	uint8_t vector38_entry_prev_opcode;
+	/* Retain the earliest RST $38 separately: a vector containing $FF will
+	 * recurse and otherwise overwrite the evidence of how execution entered it. */
+	uint8_t rst38_first_seen;
+	uint16_t rst38_first_source_pc;
+	uint16_t rst38_first_return_pc;
+	/* Keep the latest event as well for diagnosing a non-recursive handler. */
 	uint16_t rst38_source_pc;
 	uint16_t rst38_return_pc;
 	uint16_t rst38_count;

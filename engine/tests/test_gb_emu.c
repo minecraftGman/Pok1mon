@@ -77,6 +77,12 @@ static void traces_rst38_origin(void) {
 	rom[0x038] = 0x76;
 	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
 	gb_emu_run_frame(&gb, 0);
+	assert(gb.vector38_entry_seen == 1);
+	assert(gb.vector38_entry_prev_pc == 0x0100);
+	assert(gb.vector38_entry_prev_opcode == 0xFF);
+	assert(gb.rst38_first_seen == 1);
+	assert(gb.rst38_first_source_pc == 0x0100);
+	assert(gb.rst38_first_return_pc == 0x0101);
 	assert(gb.rst38_source_pc == 0x0100);
 	assert(gb.rst38_return_pc == 0x0101);
 	assert(gb.rst38_count == 1);
@@ -85,11 +91,59 @@ static void traces_rst38_origin(void) {
 	assert(gb.sp == 0xFFFC);
 }
 
+static void preserves_first_rst38_origin_in_recursive_vector(void) {
+	uint8_t rom[0x100000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* An $FF at the restart vector makes each RST $38 call itself. The first
+	 * origin must survive, while the latest event describes the recursive loop. */
+	rom[0x100] = 0xFF;
+	rom[0x038] = 0xFF;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.vector38_entry_seen == 1);
+	assert(gb.vector38_entry_prev_pc == 0x0100);
+	assert(gb.vector38_entry_prev_opcode == 0xFF);
+	assert(gb.rst38_first_seen == 1);
+	assert(gb.rst38_first_source_pc == 0x0100);
+	assert(gb.rst38_first_return_pc == 0x0101);
+	assert(gb.rst38_source_pc == 0x0038);
+	assert(gb.rst38_return_pc == 0x0039);
+	assert(gb.rst38_count == 0x1125);
+	assert(gb.last_pc == 0x0038);
+	assert(gb.last_opcode == 0xFF);
+	assert(gb.sp == 0xDDB4);
+}
+
+static void traces_direct_entry_to_rst38_vector(void) {
+	uint8_t rom[0x100000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* A non-RST control transfer into the vector must retain the predecessor,
+	 * while correctly reporting that no RST $38 executed. */
+	rom[0x100] = 0xC3;
+	rom[0x101] = 0x38;
+	rom[0x102] = 0x00;
+	rom[0x038] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.vector38_entry_seen == 1);
+	assert(gb.vector38_entry_prev_pc == 0x0100);
+	assert(gb.vector38_entry_prev_opcode == 0xC3);
+	assert(gb.rst38_first_seen == 0);
+	assert(gb.rst38_count == 0);
+	assert(gb.last_pc == 0x0038);
+	assert(gb.last_opcode == 0x76);
+	assert(gb.sp == 0xFFFE);
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
 	progresses_when_lcd_is_disabled();
 	records_unsupported_opcode();
 	traces_rst38_origin();
+	preserves_first_rst38_origin_in_recursive_vector();
+	traces_direct_entry_to_rst38_vector();
 	return 0;
 }

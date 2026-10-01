@@ -293,6 +293,14 @@ static int step(GbEmu *gb) {
 	if (gb->halted) return 4;
 
 	op_pc = gb->pc;
+	/* Preserve the instruction which first arrived at the $38 restart vector.
+	 * The vector itself may be $FF and recurse, so recording RST provenance
+	 * alone cannot distinguish an explicit RST from a bad jump or return. */
+	if (op_pc == 0x0038 && !gb->vector38_entry_seen) {
+		gb->vector38_entry_seen = 1;
+		gb->vector38_entry_prev_pc = gb->last_pc;
+		gb->vector38_entry_prev_opcode = gb->last_opcode;
+	}
 	op = fetch8(gb);
 	/* Preserve the instruction that most recently changed/advanced PC.  This
 	 * makes a legal but unexpected trip through a restart vector diagnosable
@@ -399,6 +407,13 @@ static int step(GbEmu *gb) {
 	case 0xFB: gb->ime_delay=2;break;
 	case 0xFE: sub_a(gb,fetch8(gb),0,0);cycles=8;break;
 	case 0xFF:
+			/* Keep the original source even if $0038 itself contains $FF and
+			 * repeatedly overwrites the latest-event trace. */
+			if (!gb->rst38_first_seen) {
+				gb->rst38_first_seen = 1;
+				gb->rst38_first_source_pc = op_pc;
+				gb->rst38_first_return_pc = gb->pc;
+			}
 		/* RST $38 is an official LR35902 instruction.  Record its origin before
 		 * executing it so a startup loop at the vector can be traced on the PS1. */
 		gb->rst38_source_pc = op_pc;
