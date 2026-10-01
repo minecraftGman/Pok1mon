@@ -43,6 +43,9 @@ typedef struct {
 	uint8_t buttons;
 	uint8_t previous_buttons;
 	uint8_t stat_line;
+	uint8_t fault;
+	uint8_t fault_opcode;
+	uint16_t fault_pc;
 	uint16_t pixels[GB_SCREEN_W * GB_SCREEN_H] __attribute__((aligned(4)));
 } GbEmu;
 

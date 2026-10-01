@@ -59,6 +59,10 @@ static Screen screen;
 /* 1 MiB ROM plus one spare sector, kept in .bss (PS1 has 2 MiB of RAM). */
 #define ROM_BUF_SIZE (GB_ROM_SIZE + 2048u)
 static uint8_t rom_buf[ROM_BUF_SIZE] __attribute__((aligned(4)));
+/* GbEmu contains cartridge RAM plus a 160x144 framebuffer (about 95 KiB).
+ * Keep it in BSS rather than on the PS-X EXE's small C stack: stack overflow
+ * can quietly corrupt the front-end state while leaving only a white texture. */
+static GbEmu game __attribute__((aligned(4)));
 
 static void screen_init(int r, int g, int b) {
 	for (int i = 0; i < 2; i++) {
@@ -170,6 +174,54 @@ static void show(const char *l1, const char *l2, const char *l3, const char *l4)
 	}
 }
 
+static void hex_at(char *out, int offset, uint16_t value, int digits) {
+	static const char digits_hex[] = "0123456789ABCDEF";
+	int i;
+	for (i = digits - 1; i >= 0; i--) {
+		out[offset + i] = digits_hex[value & 0x0F];
+		value >>= 4;
+	}
+}
+
+/* A textured white screen proves that the PS1 quad path is working, but it
+ * cannot distinguish an intentionally blank Game Boy frame from a CPU/video
+ * startup failure.  Turn a prolonged blank into an on-console report with
+ * enough state to trace the next fault rather than leaving a silent white
+ * screen indefinitely. */
+static void report_blank_game_boy_video(const GbEmu *game) {
+	char cpu[] = "PC 0000 LCDC 00 BANK 00";
+	char irq[] = "LY 00 IE 00 IF 00";
+	hex_at(cpu, 3, game->pc, 4);
+	hex_at(cpu, 13, game->io[0x40], 2);
+	hex_at(cpu, 21, game->rom_bank, 2);
+	hex_at(irq, 3, game->io[0x44], 2);
+	hex_at(irq, 9, game->io[0x7F], 2);
+	hex_at(irq, 15, game->io[0x0F], 2);
+	screen_set_bg(96, 0, 96);
+	/* Rebuild the text every display cycle. A one-time text submission would
+	 * alternate with the cleared half of the double buffer and be hard to read. */
+	for (;;)
+		show("Game Boy startup stayed blank", cpu, irq, "Core trace required");
+}
+
+static void report_game_boy_fault(const GbEmu *game) {
+	char fault[] = "OPCODE 00 AT PC 0000";
+	hex_at(fault, 7, game->fault_opcode, 2);
+	hex_at(fault, 16, game->fault_pc, 4);
+	screen_set_bg(96, 48, 0);
+	/* See the double-buffer note in report_blank_game_boy_video(). */
+	for (;;)
+		show("Game Boy CPU fault", fault, "Please capture this screen", "for the emulator trace");
+}
+
+static int pixels_are_white(const uint16_t *pixels) {
+	int i;
+	for (i = 0; i < GB_SCREEN_W * GB_SCREEN_H; i++)
+		if (pixels[i] != 0x7FFF)
+			return 0;
+	return 1;
+}
+
 static void hang(void) {
 	for (;;)
 		screen_flip();
@@ -211,7 +263,6 @@ int main(int argc, const char **argv) {
 	const char *banks = (h.rom_banks == 64) ? "64 banks" : "unexpected bank count";
 	show(gb_version_name(h.version), "ROM loaded from disc", banks, "Starting game...");
 
-	GbEmu game;
 	if (gb_emu_init(&game, rom_buf, size) != 0) {
 		screen_set_bg(96, 0, 96);
 		show("Could not start Game Boy runtime", "ROM initialisation failed", "", "");
@@ -223,9 +274,21 @@ int main(int argc, const char **argv) {
 	 * the Game Boy LCD, while screen_game's VSync supplies PS1 display pacing. */
 	pads_init();
 	screen_set_bg(0, 0, 0);
+	int blank_frames = 0;
 	for (;;) {
 		uint16_t pad = read_pad0();
 		const uint16_t *pixels = gb_emu_run_frame(&game, game_buttons(pad));
+		if (game.fault)
+			report_game_boy_fault(&game);
+		/* Pokémon should have produced non-white startup video well before
+		 * one emulated second has elapsed. Surface core state instead of
+		 * displaying an unexplained white texture forever. */
+		if (pixels_are_white(pixels)) {
+			if (++blank_frames >= 60)
+				report_blank_game_boy_video(&game);
+		} else {
+			blank_frames = 0;
+		}
 		screen_game(pixels);
 	}
 	return 0;

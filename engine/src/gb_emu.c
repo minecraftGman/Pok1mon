@@ -275,7 +275,7 @@ static int cb_step(GbEmu *gb) {
 
 static int step(GbEmu *gb) {
 	uint8_t op, v;
-	uint16_t nn;
+	uint16_t nn, op_pc;
 	int r, cycles = 4;
 	uint8_t pending = (uint8_t)(gb->io[0x0F] & gb->io[0x7F] & 0x1F);
 
@@ -292,6 +292,7 @@ static int step(GbEmu *gb) {
 	}
 	if (gb->halted) return 4;
 
+	op_pc = gb->pc;
 	op = fetch8(gb);
 	if (op >= 0x40 && op <= 0x7F) {
 		if (op == 0x76) { gb->halted = 1; return 4; }
@@ -394,7 +395,13 @@ static int step(GbEmu *gb) {
 	case 0xFE: sub_a(gb,fetch8(gb),0,0);cycles=8;break;
 	case 0xFF: push16(gb,gb->pc);gb->pc=0x38;cycles=16;break;
 	default:
-		/* Undocumented opcodes are treated as one-byte NOPs on the DMG. */
+		/* Official Pokémon ROM code never uses an undocumented LR35902 opcode.
+		 * Record one as a hard fault rather than silently treating it as a NOP:
+		 * the latter conceals a bad jump or a missing CPU implementation and
+		 * turns the result into an opaque white screen. */
+		gb->fault = 1;
+		gb->fault_opcode = op;
+		gb->fault_pc = op_pc;
 		break;
 	}
 	return cycles;
@@ -549,6 +556,8 @@ const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
 		int cycles = step(gb);
 		tick(gb, cycles);
 		elapsed += cycles;
+		if (gb->fault)
+			break;
 	}
 	return gb->pixels;
 }

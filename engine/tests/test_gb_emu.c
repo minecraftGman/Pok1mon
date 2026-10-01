@@ -52,9 +52,24 @@ static void progresses_when_lcd_is_disabled(void) {
 	assert(gb.hram[0] == 0x5A);
 }
 
+static void records_unsupported_opcode(void) {
+	uint8_t rom[0x100000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* $D3 is an undocumented LR35902 opcode. A valid Pokémon ROM should never
+	 * execute it, so preserve its location for the PS1-side diagnostic. */
+	rom[0x100] = 0xD3;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.fault == 1);
+	assert(gb.fault_opcode == 0xD3);
+	assert(gb.fault_pc == 0x0100);
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
 	progresses_when_lcd_is_disabled();
+	records_unsupported_opcode();
 	return 0;
 }
