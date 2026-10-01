@@ -340,7 +340,13 @@ static int step(GbEmu *gb) {
 	case 0x12: write8(gb,gb->de,REG_A(gb)); cycles=8; break;
 	case 0x1A: SET_A(gb,read8(gb,gb->de)); cycles=8; break;
 	case 0x17: v=REG_A(gb); { uint8_t c=(uint8_t)((REG_F(gb)&FC)!=0); SET_A(gb,(uint8_t)((v<<1)|c)); SET_F(gb,(v&0x80)?FC:0); } break;
-	case 0x18: gb->pc=(uint16_t)(gb->pc+(int8_t)fetch8(gb)); cycles=12; break;
+	case 0x18:
+		/* JR is relative to PC AFTER fetching the displacement. Keep the fetch
+		 * separate so operand evaluation order cannot select the old PC. */
+		v = fetch8(gb);
+		gb->pc = (uint16_t)(gb->pc + (int8_t)v);
+		cycles = 12;
+		break;
 	case 0x1F: v=REG_A(gb); { uint8_t c=(uint8_t)((REG_F(gb)&FC)!=0); SET_A(gb,(uint8_t)((v>>1)|(c<<7))); SET_F(gb,(v&1)?FC:0); } break;
 	case 0x20: v=fetch8(gb); if (cond(gb,0)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
 	case 0x22: write8(gb,gb->hl++,REG_A(gb)); cycles=8; break;

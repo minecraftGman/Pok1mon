@@ -137,6 +137,73 @@ static void traces_direct_entry_to_rst38_vector(void) {
 	assert(gb.sp == 0xFFFE);
 }
 
+static void relative_jumps_use_post_operand_pc(void) {
+	static const uint8_t opcodes[] = {0x18, 0x20, 0x28, 0x30, 0x38};
+	static const int offsets[] = {0, 1, 2, 127, -3, -4, -128};
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	size_t op, offset;
+	unsigned flags;
+	for (op = 0; op < sizeof(opcodes); op++) {
+		for (offset = 0; offset < sizeof(offsets) / sizeof(offsets[0]); offset++) {
+			for (flags = 0; flags < 16; flags++) {
+				uint16_t target = (uint16_t)(0x0102 + offsets[offset]);
+				uint8_t f = (uint8_t)(flags << 4);
+				int taken = op == 0 || (op == 1 && !(f & 0x80)) ||
+					(op == 2 && (f & 0x80)) || (op == 3 && !(f & 0x10)) ||
+					(op == 4 && (f & 0x10));
+				/* Trap a one-byte-early target instead of letting NOPs hide it.
+				 * Both the taken target and the fall-through path halt. */
+				memset(rom, 0xD3, sizeof(rom));
+				rom[0x100] = opcodes[op];
+				rom[0x101] = (uint8_t)offsets[offset];
+				rom[0x102] = 0x76;
+				rom[target] = 0x76;
+				assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+				gb.af = (uint16_t)(0x5A00 | f);
+				gb.io[0x40] = 0; /* No rendering needed for CPU-only checks. */
+				gb_emu_run_frame(&gb, 0);
+				assert(gb.fault == 0);
+				assert(gb.halted == 1);
+				assert(gb.last_pc == (taken ? target : 0x0102));
+				assert(gb.pc == (uint16_t)(gb.last_pc + 1));
+				assert(gb.af == (uint16_t)(0x5A00 | f));
+				assert(gb.sp == 0xFFFE);
+			}
+		}
+	}
+}
+
+static void relative_jump_self_loop_and_wrap(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	memset(rom, 0xD3, sizeof(rom));
+	rom[0x100] = 0x18; rom[0x101] = 0xFE; /* JR -2 stays at $0100. */
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb.io[0x40] = 0;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.fault == 0);
+	assert(gb.pc == 0x0100);
+	assert(gb.halted == 0);
+	assert(gb.last_pc == 0x0100);
+	assert(gb.sp == 0xFFFE);
+
+	/* Fetch the operand at $FFFF: the post-fetch PC wraps to $0000,
+	 * then adding +2 must land on the HALT at $0002, not $0001. */
+	rom[0x002] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb.io[0x40] = 0;
+	gb.pc = 0xFFFE;
+	gb.hram[0x7E] = 0x18;
+	gb.io[0x7F] = 0x02;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.fault == 0);
+	assert(gb.halted == 1);
+	assert(gb.last_pc == 0x0002);
+	assert(gb.pc == 0x0003);
+	assert(gb.sp == 0xFFFE);
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
@@ -145,5 +212,7 @@ int main(void) {
 	traces_rst38_origin();
 	preserves_first_rst38_origin_in_recursive_vector();
 	traces_direct_entry_to_rst38_vector();
+	relative_jumps_use_post_operand_pc();
+	relative_jump_self_loop_and_wrap();
 	return 0;
 }
