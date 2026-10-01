@@ -35,11 +35,13 @@ jobs:
             "https://github.com/Lameguy64/PSn00bSDK/releases/download/v${PSN00BSDK_VERSION}/PSn00bSDK-${PSN00BSDK_VERSION}-Linux.zip"
           unzip -q /tmp/psn.zip -d ~/psn00bsdk
 
-      - name: Host unit tests (ROM header parser)
+      - name: Host unit tests
         working-directory: engine
         run: |
-          cc -Wall -Wextra -Isrc src/gb_header.c tests/test_gb_header.c -o /tmp/test_gb_header
+          cc -Wall -Wextra -Werror -Isrc src/gb_header.c tests/test_gb_header.c -o /tmp/test_gb_header
           /tmp/test_gb_header
+          cc -Wall -Wextra -Werror -Isrc src/gb_emu.c tests/test_gb_emu.c -o /tmp/test_gb_emu
+          /tmp/test_gb_emu
 
       - name: Build engine
         working-directory: engine
