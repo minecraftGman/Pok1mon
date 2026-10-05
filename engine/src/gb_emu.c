@@ -600,18 +600,67 @@ static void update_stat(GbEmu *gb) {
 	gb->stat_line = line;
 }
 
-static void tick(GbEmu *gb, int cycles) {
-	int period;
-	gb->div_counter = (uint16_t)(gb->div_counter + cycles);
-	if (gb->io[0x07] & 4) {
-		static const int periods[4] = {1024, 16, 64, 256};
-		period = periods[gb->io[0x07] & 3];
-		gb->timer_counter = (uint16_t)(gb->timer_counter + cycles);
-		while (gb->timer_counter >= period) {
-			gb->timer_counter = (uint16_t)(gb->timer_counter - period);
-			if (++gb->io[0x05] == 0) { gb->io[0x05] = gb->io[0x06]; gb->io[0x0F] |= 4; }
-		}
+/* Return the first cycle at which TIMA could overflow.  HALT can jump directly
+ * to that point, but must not pass it: the resulting timer request may wake it. */
+static int cycles_until_timer_overflow(const GbEmu *gb) {
+	static const int periods[4] = {1024, 16, 64, 256};
+	int period, increments;
+	if (!(gb->io[0x07] & 4)) return 0x7FFFFFFF;
+	period = periods[gb->io[0x07] & 3];
+	/* A TAC frequency change is normalized by the instruction's following tick.
+	 * Keep this defensive case bounded if a host-side diagnostic changed it directly. */
+	if (gb->timer_counter >= period) return 4;
+	increments = 256 - gb->io[0x05];
+	return period - gb->timer_counter + (increments - 1) * period;
+}
+
+/* PPU mode and LY changes feed STAT's edge detector, even when the current
+ * mode's interrupt is disabled.  Do not batch HALT across any such transition. */
+static int cycles_until_ppu_transition(const GbEmu *gb) {
+	if (!(gb->io[0x40] & 0x80)) return 0x7FFFFFFF;
+	if (gb->ppu_counter < 80) return 80 - gb->ppu_counter;
+	if (gb->ppu_counter < 252) return 252 - gb->ppu_counter;
+	return 456 - gb->ppu_counter;
+}
+
+static void tick_timer(GbEmu *gb, int cycles) {
+	static const int periods[4] = {1024, 16, 64, 256};
+	static const unsigned shifts[4] = {10, 4, 6, 8};
+	int period, ticks, to_overflow, repeat, total;
+	unsigned shift;
+	uint8_t tima, tma;
+	if (!(gb->io[0x07] & 4)) return;
+	period = periods[gb->io[0x07] & 3];
+	total = gb->timer_counter + cycles;
+	/* Most instructions do not reach a timer edge. All four periods are
+	 * powers of two: avoid a MIPS divide/remainder on every CPU instruction. */
+	if (total < period) {
+		gb->timer_counter = (uint16_t)total;
+		return;
 	}
+	shift = shifts[gb->io[0x07] & 3];
+	ticks = (int)((unsigned)total >> shift);
+	gb->timer_counter = (uint16_t)(total & (period - 1));
+	if (!ticks) return;
+	tima = gb->io[0x05];
+	to_overflow = 256 - tima;
+	if (ticks < to_overflow) {
+		gb->io[0x05] = (uint8_t)(tima + ticks);
+		return;
+	}
+	/* This is algebraically the same sequence as incrementing TIMA once per
+	 * period and immediately reloading TMA on each wrap, without making a
+	 * halted high-frequency timer turn every idle batch back into a loop. */
+	ticks -= to_overflow;
+	tma = gb->io[0x06];
+	repeat = 256 - tma;
+	gb->io[0x05] = (uint8_t)(tma + (ticks < repeat ? ticks : ticks % repeat));
+	gb->io[0x0F] |= 4;
+}
+
+static void tick(GbEmu *gb, int cycles) {
+	gb->div_counter = (uint16_t)(gb->div_counter + cycles);
+	tick_timer(gb, cycles);
 	if (!(gb->io[0x40] & 0x80)) {
 		gb->io[0x44] = 0; gb->ppu_counter = 0; update_stat(gb); return;
 	}
@@ -627,6 +676,18 @@ static void tick(GbEmu *gb, int cycles) {
 		}
 	}
 	update_stat(gb);
+}
+
+/* A halted CPU normally costs one host dispatch every four cycles.  Advance it
+ * directly to the nearest hardware transition instead.  The caller has already
+ * ruled out enabled pending requests and deferred EI, so no CPU-visible action
+ * can occur before the selected timer overflow or PPU mode/LY transition. */
+static int halted_idle_cycles(const GbEmu *gb, int remaining) {
+	int cycles = cycles_until_timer_overflow(gb);
+	int ppu_cycles = cycles_until_ppu_transition(gb);
+	if (ppu_cycles < cycles) cycles = ppu_cycles;
+	if (remaining < cycles) cycles = remaining;
+	return cycles > 0 ? cycles : 4;
 }
 
 int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
@@ -662,8 +723,18 @@ const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
 	 * edge.  Advance a full, bounded emulated frame instead so setup code
 	 * continues and the PS1 frontend can continue presenting frames. */
 	while (elapsed < 70224) {
-		int cycles = step(gb);
-		tick(gb, cycles);
+		uint8_t pending = (uint8_t)(gb->io[0x0F] & gb->io[0x7F] & 0x1F);
+		int cycles;
+		/* EI becomes effective only after the following instruction boundary.
+		 * Let step consume that boundary before batching a HALT, and let step
+		 * handle every enabled request so its wake/service ordering is unchanged. */
+		if (gb->halted && !gb->ime_delay && !pending) {
+			cycles = halted_idle_cycles(gb, 70224 - elapsed);
+			tick(gb, cycles);
+		} else {
+			cycles = step(gb);
+			tick(gb, cycles);
+		}
 		elapsed += cycles;
 		if (gb->fault)
 			break;

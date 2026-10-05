@@ -270,6 +270,82 @@ static void completes_hram_dma_delay(void) {
 	assert(gb.trace_count == 0 && gb.trace_next == 0 && gb.trace_frozen == 0);
 }
 
+/* EI is delayed across the following HALT instruction.  The timer overflow must
+ * wake the CPU at its exact edge, then be serviced with IME enabled rather than
+ * being skipped by an idle-cycle batch. */
+static void wakes_halt_on_timer_after_ei_delay(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* DI; TIMA=$FE; TMA=$00; TAC=enable, 16 cycles; EI; HALT. */
+	rom[0x100] = 0xF3;
+	rom[0x101] = 0x3E; rom[0x102] = 0xFE;
+	rom[0x103] = 0xE0; rom[0x104] = 0x05;
+	rom[0x105] = 0x3E; rom[0x106] = 0x00;
+	rom[0x107] = 0xE0; rom[0x108] = 0x06;
+	rom[0x109] = 0x3E; rom[0x10A] = 0x05;
+	rom[0x10B] = 0xE0; rom[0x10C] = 0x07;
+	rom[0x10D] = 0xFB; rom[0x10E] = 0x76;
+	/* Timer handler disables its source before halting, making the final state
+	 * unambiguous after the rest of the frame budget is consumed. */
+	rom[0x050] = 0x3E; rom[0x051] = 0x00;
+	rom[0x052] = 0xE0; rom[0x053] = 0x07;
+	rom[0x054] = 0x3E; rom[0x055] = 0xA5;
+	rom[0x056] = 0xEA; rom[0x057] = 0x80; rom[0x058] = 0xFF;
+	rom[0x059] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb.io[0x7F] = 0x04;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.hram[0] == 0xA5);
+	assert(gb.halted == 1);
+	assert(gb.ime == 0 && gb.ime_delay == 0);
+	assert((gb.io[0x07] & 4) == 0);
+}
+
+/* Mode 0's STAT edge occurs after mode 2 then mode 3.  A HALT batch must visit
+ * both PPU transitions; otherwise it would miss the edge and never execute the
+ * post-HALT code while IME is disabled. */
+static void wakes_halt_on_stat_mode_transition(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	rom[0x100] = 0x76;
+	rom[0x101] = 0x3E; rom[0x102] = 0x00;
+	rom[0x103] = 0xEA; rom[0x104] = 0xFF; rom[0x105] = 0xFF; /* Disable IE. */
+	rom[0x106] = 0x3E; rom[0x107] = 0x5A;
+	rom[0x108] = 0xEA; rom[0x109] = 0x80; rom[0x10A] = 0xFF;
+	rom[0x10B] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb.io[0x41] = 0x08; /* STAT mode 0 interrupt enabled. */
+	gb.io[0x7F] = 0x02;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.hram[0] == 0x5A);
+	assert(gb.halted == 1);
+	assert((gb.io[0x0F] & 0x02) != 0);
+	assert(gb.io[0x7F] == 0);
+}
+
+/* High-frequency timers are common during delay loops.  With LCD disabled the
+ * CPU spends almost a whole frame halted, exercising the bulk timer advance and
+ * its repeated TMA reloads without a PPU transition limiting the batch size. */
+static void advances_high_frequency_timer_while_halted(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	rom[0x100] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb.io[0x40] = 0;
+	gb.io[0x05] = 0xFE;
+	gb.io[0x06] = 0xA0;
+	gb.io[0x07] = 0x05; /* enabled, 16-cycle period */
+	gb_emu_run_frame(&gb, 0);
+	/* 70,224 / 16 = 4,389 increments.  Starting at $FE, the first wrap reloads
+	 * $A0 and the remaining 4,387 increments leave $E3. */
+	assert(gb.io[0x05] == 0xE3);
+	assert((gb.io[0x0F] & 0x04) != 0);
+	assert(gb.halted == 1);
+}
+
 static void renders_scrolled_background_and_window(void) {
 	uint8_t rom[0x8000];
 	GbEmu gb;
@@ -345,6 +421,9 @@ int main(void) {
 	relative_jump_self_loop_and_wrap();
 	freezes_instruction_history_before_first_rst();
 	completes_hram_dma_delay();
+	wakes_halt_on_timer_after_ei_delay();
+	wakes_halt_on_stat_mode_transition();
+	advances_high_frequency_timer_while_halted();
 	renders_scrolled_background_and_window();
 	renders_dmg_sprite_priority_and_disable();
 	return 0;
