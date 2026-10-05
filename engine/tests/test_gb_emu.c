@@ -204,6 +204,48 @@ static void relative_jump_self_loop_and_wrap(void) {
 	assert(gb.sp == 0xFFFE);
 }
 
+static void freezes_instruction_history_before_first_rst(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	GbTrace saved[GB_TRACE_LEN];
+	unsigned i;
+	uint8_t next;
+	uint16_t rst_count;
+	memset(rom, 0, sizeof(rom));
+	/* Twelve NOPs wrap the ring, then LD HL,$0008; JP HL; RST $38.
+	 * Trace must retain the jump, not fill up with recursive vector calls. */
+	rom[0x10C] = 0x21; rom[0x10D] = 0x08; rom[0x10E] = 0x00;
+	rom[0x10F] = 0xE9;
+	rom[0x008] = 0xFF; rom[0x038] = 0xFF;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	assert(gb.trace_count == 0 && gb.trace_frozen == 0);
+	gb.io[0x40] = 0;
+	gb.sp = 0xDFFE;
+	gb.wram[0x1FFE] = 0x34; gb.wram[0x1FFF] = 0x12;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.trace_frozen == 1 && gb.trace_count == GB_TRACE_LEN);
+	for (i = 0; i < GB_TRACE_LEN; i++) {
+		const GbTrace *t = &gb.trace[(gb.trace_next + i) % GB_TRACE_LEN];
+		uint16_t expected = i < 6 ? (uint16_t)(0x107 + i) : (i == 6 ? 0x10F : 0x008);
+		assert(t->pc == expected);
+		assert(t->sp == 0xDFFE);
+		assert(t->stack_word == 0x1234);
+		assert(t->bank == 1);
+		assert(t->hl == (i < 6 ? 0x014D : 0x0008));
+		assert(t->opcode == (i < 5 ? 0 : (i == 5 ? 0x21 : (i == 6 ? 0xE9 : 0xFF))));
+	}
+	memcpy(saved, gb.trace, sizeof(saved));
+	next = gb.trace_next;
+	rst_count = gb.rst38_count;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.rst38_count == (uint16_t)(rst_count + 4389)); /* 70224 / 16 */
+	assert(gb.rst38_source_pc == 0x0038);
+	assert(memcmp(saved, gb.trace, sizeof(saved)) == 0);
+	assert(gb.trace_next == next);
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	assert(gb.trace_count == 0 && gb.trace_frozen == 0 && gb.trace_next == 0);
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
@@ -214,5 +256,6 @@ int main(void) {
 	traces_direct_entry_to_rst38_vector();
 	relative_jumps_use_post_operand_pc();
 	relative_jump_self_loop_and_wrap();
+	freezes_instruction_history_before_first_rst();
 	return 0;
 }

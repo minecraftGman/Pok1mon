@@ -21,6 +21,13 @@ enum {
 	GB_BTN_START  = 0x80
 };
 
+#define GB_TRACE_LEN 8
+
+typedef struct {
+	uint16_t pc, sp, af, bc, de, hl, stack_word;
+	uint8_t opcode, bank;
+} GbTrace;
+
 typedef struct {
 	const uint8_t *rom;
 	size_t rom_size;
@@ -65,6 +72,10 @@ typedef struct {
 	uint16_t rst38_source_pc;
 	uint16_t rst38_return_pc;
 	uint16_t rst38_count;
+	/* Pre-instruction snapshots, frozen on the first $FF opcode. Emulation
+	 * continues unchanged; later recursive RSTs cannot erase the lead-in. */
+	GbTrace trace[GB_TRACE_LEN];
+	uint8_t trace_next, trace_count, trace_frozen;
 	uint16_t pixels[GB_SCREEN_W * GB_SCREEN_H] __attribute__((aligned(4)));
 } GbEmu;
 

@@ -17,7 +17,7 @@
 #define SCREEN_W 320
 #define SCREEN_H 240
 #define OT_LEN   8
-#define BUF_LEN  4096
+#define BUF_LEN  16384 /* Room for the eight-row frozen CPU trace and font primitives. */
 /* Double-buffered display occupies x=0..319. Keep the 160x144 16-bit Game
  * Boy texture beside it in otherwise unused VRAM. */
 #define GB_TEX_X 320
@@ -190,25 +190,41 @@ static void hex_at(char *out, int offset, uint16_t value, int digits) {
  * screen indefinitely. */
 static void report_blank_game_boy_video(const GbEmu *game) {
 	char cpu[] = "PC 0000 PREV 0000 OP 00";
-	char entry[] = "ENTRY 0000 OP 00 RST 0000";
-	char rst_state[] = "TO 0000 N 0000 SP 0000";
-	/* The latest RST $38 event becomes $0038 -> $0039 in a recursive vector.
-	 * Show both the predecessor that first entered $0038 and the immutable
-	 * first RST event, so bad jumps/returns and explicit RSTs are distinguishable. */
+	/* Display the frozen lead-in, not thousands of recursive RSTs afterward. */
 	hex_at(cpu, 3, game->pc, 4);
 	hex_at(cpu, 13, game->last_pc, 4);
 	hex_at(cpu, 21, game->last_opcode, 2);
-	hex_at(entry, 6, game->vector38_entry_prev_pc, 4);
-	hex_at(entry, 14, game->vector38_entry_prev_opcode, 2);
-	hex_at(entry, 21, game->rst38_first_source_pc, 4);
-	hex_at(rst_state, 3, game->rst38_first_return_pc, 4);
-	hex_at(rst_state, 10, game->rst38_count, 4);
-	hex_at(rst_state, 18, game->sp, 4);
 	screen_set_bg(96, 0, 96);
 	/* Rebuild the text every display cycle. A one-time text submission would
 	 * alternate with the cleared half of the double buffer and be hard to read. */
-	for (;;)
-		show("Game Boy startup stayed blank", cpu, entry, rst_state);
+	for (;;) {
+		int i;
+		text(16, 8, "GB TRACE V3 - OLDEST FIRST");
+		text(16, 24, "PC   OP SP   HL   TOP  BANK");
+		for (i = 0; i < game->trace_count; i++) {
+			int n = (game->trace_next + GB_TRACE_LEN - game->trace_count + i) % GB_TRACE_LEN;
+			const GbTrace *t = &game->trace[n];
+			char row[] = "0000 00 0000 0000 0000 00";
+			hex_at(row, 0, t->pc, 4);
+			hex_at(row, 5, t->opcode, 2);
+			hex_at(row, 8, t->sp, 4);
+			hex_at(row, 13, t->hl, 4);
+			hex_at(row, 18, t->stack_word, 4);
+			hex_at(row, 23, t->bank, 2);
+			text(16, 40 + i * 16, row);
+		}
+		if (game->trace_count) {
+			const GbTrace *t = &game->trace[(game->trace_next + GB_TRACE_LEN - 1) % GB_TRACE_LEN];
+			char regs[] = "AF 0000 BC 0000 DE 0000";
+			hex_at(regs, 3, t->af, 4);
+			hex_at(regs, 11, t->bc, 4);
+			hex_at(regs, 19, t->de, 4);
+			text(16, 172, regs);
+		}
+		text(16, 188, game->trace_frozen ? "FROZEN BEFORE FIRST RST 38" : "LIVE HISTORY - NO RST 38");
+		text(16, 204, cpu);
+		screen_flip();
+	}
 }
 
 static void report_game_boy_fault(const GbEmu *game) {

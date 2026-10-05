@@ -302,6 +302,17 @@ static int step(GbEmu *gb) {
 		gb->vector38_entry_prev_opcode = gb->last_opcode;
 	}
 	op = fetch8(gb);
+	if (!gb->trace_frozen) {
+		GbTrace *t = &gb->trace[gb->trace_next];
+		t->pc = op_pc; t->opcode = op; t->bank = gb->rom_bank;
+		t->sp = gb->sp; t->af = gb->af; t->bc = gb->bc;
+		t->de = gb->de; t->hl = gb->hl;
+		t->stack_word = read8(gb, gb->sp);
+		t->stack_word |= (uint16_t)read8(gb, (uint16_t)(gb->sp + 1)) << 8;
+		gb->trace_next = (uint8_t)((gb->trace_next + 1) % GB_TRACE_LEN);
+		if (gb->trace_count < GB_TRACE_LEN) gb->trace_count++;
+		if (op == 0xFF) gb->trace_frozen = 1;
+	}
 	/* Preserve the instruction that most recently changed/advanced PC.  This
 	 * makes a legal but unexpected trip through a restart vector diagnosable
 	 * on hardware without changing emulation behaviour. */
