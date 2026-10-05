@@ -257,6 +257,7 @@ static void completes_hram_dma_delay(void) {
 	rom[0x100] = 0xCD; rom[0x101] = 0x80; rom[0x102] = 0xFF;
 	rom[0x103] = 0x76;
 	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb.trace_enabled = 0; /* Normal PS1 gameplay path must not populate the ring. */
 	memcpy(gb.hram, dma, sizeof(dma));
 	gb.io[0x40] = 0;
 	gb.wram[0] = 0x5A;
@@ -266,6 +267,70 @@ static void completes_hram_dma_delay(void) {
 	assert(gb.sp == 0xFFFE);
 	assert((gb.af >> 8) == 0);
 	assert(gb.oam[0] == 0x5A);
+	assert(gb.trace_count == 0 && gb.trace_next == 0 && gb.trace_frozen == 0);
+}
+
+static void renders_scrolled_background_and_window(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	const uint16_t *pixels;
+	int row;
+	memset(rom, 0, sizeof(rom));
+	rom[0x100] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	/* Tile 1 repeats colors 0,1,2,3; tile 2 is solid color 2. */
+	for (row = 0; row < 8; row++) {
+		gb.vram[0x10 + row * 2] = 0x55;
+		gb.vram[0x10 + row * 2 + 1] = 0x33;
+		gb.vram[0x20 + row * 2] = 0x00;
+		gb.vram[0x20 + row * 2 + 1] = 0xFF;
+	}
+	memset(&gb.vram[0x1800], 1, 0x400);
+	memset(&gb.vram[0x1C00], 2, 0x400);
+	gb.io[0x40] = 0xF1; /* LCD, BG, unsigned tiles, and window using $9C00. */
+	gb.io[0x42] = 0;
+	gb.io[0x43] = 3;
+	gb.io[0x47] = 0xE4;
+	gb.io[0x4A] = 10;
+	gb.io[0x4B] = 12; /* Window begins at screen X 5. */
+	pixels = gb_emu_run_frame(&gb, 0);
+	assert(pixels == gb.pixels);
+	assert(pixels[9 * GB_SCREEN_W] == 0x0000);       /* BG source X 3, color 3. */
+	assert(pixels[9 * GB_SCREEN_W + 1] == 0x7FFF);   /* BG source X 4, color 0. */
+	assert(pixels[10 * GB_SCREEN_W + 4] == 0x0000);  /* Last BG pixel before window. */
+	assert(pixels[10 * GB_SCREEN_W + 5] == 0x2D6B);  /* Window tile color 2. */
+}
+
+static void renders_dmg_sprite_priority_and_disable(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	const uint16_t *pixels;
+	int row;
+	memset(rom, 0, sizeof(rom));
+	rom[0x100] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	/* BG tile 0 is color 1, sprite tile 1 is color 2, tile 2 is color 3. */
+	for (row = 0; row < 8; row++) {
+		gb.vram[row * 2] = 0xFF;
+		gb.vram[row * 2 + 1] = 0x00;
+		gb.vram[0x10 + row * 2] = 0x00;
+		gb.vram[0x10 + row * 2 + 1] = 0xFF;
+		gb.vram[0x20 + row * 2] = 0xFF;
+		gb.vram[0x20 + row * 2 + 1] = 0xFF;
+	}
+	gb.io[0x40] = 0x93; /* LCD, BG, unsigned tiles, 8x8 OBJ. */
+	gb.io[0x47] = gb.io[0x48] = gb.io[0x49] = 0xE4;
+	/* OAM entry 1 has a smaller X than entry 0, so it wins their overlap. */
+	gb.oam[0] = 16; gb.oam[1] = 38; gb.oam[2] = 1;
+	gb.oam[4] = 16; gb.oam[5] = 34; gb.oam[6] = 2;
+	/* A nontransparent OBJ behind a nonzero BG pixel must not replace the BG. */
+	gb.oam[8] = 16; gb.oam[9] = 48; gb.oam[10] = 2; gb.oam[11] = 0x80;
+	pixels = gb_emu_run_frame(&gb, 0);
+	assert(pixels[30] == 0x0000); /* Smaller-X entry 1 (color 3), not entry 0. */
+	assert(pixels[40] == 0x56B5); /* BG color 1 remains in front of entry 2. */
+	gb.io[0x40] &= (uint8_t)~2;
+	pixels = gb_emu_run_frame(&gb, 0);
+	assert(pixels[30] == 0x56B5); /* OBJ disable removes every sprite overlay. */
 }
 
 int main(void) {
@@ -280,5 +345,7 @@ int main(void) {
 	relative_jump_self_loop_and_wrap();
 	freezes_instruction_history_before_first_rst();
 	completes_hram_dma_delay();
+	renders_scrolled_background_and_window();
+	renders_dmg_sprite_priority_and_disable();
 	return 0;
 }

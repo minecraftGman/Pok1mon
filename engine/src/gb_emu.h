@@ -76,6 +76,7 @@ typedef struct {
 	 * continues unchanged; later recursive RSTs cannot erase the lead-in. */
 	GbTrace trace[GB_TRACE_LEN];
 	uint8_t trace_next, trace_count, trace_frozen;
+	uint8_t trace_enabled; /* Host diagnostics default on; PS1 release disables it. */
 	uint16_t pixels[GB_SCREEN_W * GB_SCREEN_H] __attribute__((aligned(4)));
 } GbEmu;
 

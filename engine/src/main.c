@@ -16,6 +16,11 @@
 
 #define SCREEN_W 320
 #define SCREEN_H 240
+/* Preserve the DMG's 10:9 aspect ratio with an overscan-safe border. */
+#define GAME_W 240
+#define GAME_H 216
+#define GAME_X ((SCREEN_W - GAME_W) / 2)
+#define GAME_Y ((SCREEN_H - GAME_H) / 2)
 #define OT_LEN   8
 #define BUF_LEN  16384 /* Room for the eight-row frozen CPU trace and font primitives. */
 /* Double-buffered display occupies x=0..319. Keep the 160x144 16-bit Game
@@ -103,8 +108,8 @@ static void screen_flip(void) {
 	ClearOTagR(disp->ot, OT_LEN);
 }
 
-/* Upload one Game Boy frame and present it scaled from 160x144 to the PS1's
- * 320x240 display. The whole source image is a single 16-bit texture, so
+/* Upload one Game Boy frame and present it at 240x216 inside the PS1's
+ * 320x240 display, rather than stretching it across the entire output. The whole source image is a single 16-bit texture, so
  * gameplay costs one GPU primitive per frame rather than one per pixel. */
 static void screen_game(const uint16_t *pixels) {
 	RECT texture = { GB_TEX_X, GB_TEX_Y, GB_SCREEN_W, GB_SCREEN_H };
@@ -116,7 +121,8 @@ static void screen_game(const uint16_t *pixels) {
 	LoadImage(&texture, (uint32_t *)pixels);
 	setPolyFT4(quad);
 	setRGB0(quad, 128, 128, 128);
-	setXY4(quad, 0, 0, SCREEN_W, 0, 0, SCREEN_H, SCREEN_W, SCREEN_H);
+	setXY4(quad, GAME_X, GAME_Y, GAME_X + GAME_W, GAME_Y,
+	       GAME_X, GAME_Y + GAME_H, GAME_X + GAME_W, GAME_Y + GAME_H);
 	setUV4(quad, 0, 0, GB_SCREEN_W - 1, 0,
 	       0, GB_SCREEN_H - 1, GB_SCREEN_W - 1, GB_SCREEN_H - 1);
 	setTPage(quad, 2, 0, GB_TEX_X, GB_TEX_Y);
@@ -221,7 +227,8 @@ static void report_blank_game_boy_video(const GbEmu *game) {
 			hex_at(regs, 19, t->de, 4);
 			text(16, 172, regs);
 		}
-		text(16, 188, game->trace_frozen ? "FROZEN BEFORE FIRST RST 38" : "LIVE HISTORY - NO RST 38");
+		text(16, 188, !game->trace_enabled ? "DETAILED TRACE DISABLED" :
+			(game->trace_frozen ? "FROZEN BEFORE FIRST RST 38" : "LIVE HISTORY - NO RST 38"));
 		text(16, 204, cpu);
 		screen_flip();
 	}
@@ -291,6 +298,10 @@ int main(int argc, const char **argv) {
 		show("Could not start Game Boy runtime", "ROM initialisation failed", "", "");
 		hang();
 	}
+
+	/* Full register/stack snapshots on every opcode are for debugging, not
+	 * normal gameplay on a 33 MHz CPU. Basic fault/RST provenance stays on. */
+	game.trace_enabled = 0;
 
 	/* The controller is sampled once per fixed Game Boy frame budget.  This
 	 * intentionally keeps startup progressing when the ROM temporarily disables

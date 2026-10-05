@@ -302,7 +302,7 @@ static int step(GbEmu *gb) {
 		gb->vector38_entry_prev_opcode = gb->last_opcode;
 	}
 	op = fetch8(gb);
-	if (!gb->trace_frozen) {
+	if (gb->trace_enabled && !gb->trace_frozen) {
 		GbTrace *t = &gb->trace[gb->trace_next];
 		t->pc = op_pc; t->opcode = op; t->bank = gb->rom_bank;
 		t->sp = gb->sp; t->af = gb->af; t->bc = gb->bc;
@@ -458,63 +458,125 @@ static uint16_t shade(uint8_t p, uint8_t color) {
 	return mono[(p >> (color * 2)) & 3];
 }
 
-static uint8_t tile_pixel(GbEmu *gb, int base, int tile, int x, int y) {
-	int addr;
-	uint8_t lo, hi;
-	if (base == 0x0000)
-		addr = (int)(int8_t)tile * 16 + 0x1000;
-	else
-		addr = tile * 16;
-	lo = gb->vram[addr + y * 2];
-	hi = gb->vram[addr + y * 2 + 1];
-	return (uint8_t)(((hi >> (7 - x)) & 1) << 1 | ((lo >> (7 - x)) & 1));
+static void make_palette(uint16_t out[4], uint8_t p) {
+	int i;
+	for (i = 0; i < 4; i++) out[i] = shade(p, (uint8_t)i);
+}
+
+/* Render a contiguous part of one tile-map row.  This fetches each tile row once,
+ * rather than decoding its tile and row independently for every screen pixel. */
+static void render_bg_span(GbEmu *gb, uint16_t *pixels, uint8_t *colors,
+	int start, int end, int sx, int sy, int map, int base, const uint16_t palette[4]) {
+	while (start < end) {
+		int tile_x, bit, count, addr, i;
+		uint8_t tile, lo, hi;
+		sx &= 255;
+		tile_x = sx >> 3;
+		bit = sx & 7;
+		count = 8 - bit;
+		tile = gb->vram[map + (sy >> 3) * 32 + tile_x];
+		if (count > end - start) count = end - start;
+		addr = base ? tile * 16 : (int)(int8_t)tile * 16 + 0x1000;
+		lo = gb->vram[addr + (sy & 7) * 2];
+		hi = gb->vram[addr + (sy & 7) * 2 + 1];
+		for (i = 0; i < count; i++, bit++) {
+			uint8_t color = (uint8_t)(((hi >> (7 - bit)) & 1) << 1 |
+				((lo >> (7 - bit)) & 1));
+			colors[start + i] = color;
+			pixels[start + i] = palette[color];
+		}
+		start += count;
+		sx += count;
+	}
 }
 
 static void render(GbEmu *gb) {
+	uint16_t bg_palette[4], obj0_palette[4], obj1_palette[4];
+	uint8_t bg_colors[GB_SCREEN_W], sprite_covered[GB_SCREEN_W];
 	int x, y, i;
 	uint8_t lcdc = gb->io[0x40];
 	if (!(lcdc & 0x80)) {
 		for (i = 0; i < GB_SCREEN_W * GB_SCREEN_H; i++) gb->pixels[i] = 0x7FFF;
 		return;
 	}
+	make_palette(bg_palette, gb->io[0x47]);
+	if (lcdc & 2) {
+		make_palette(obj0_palette, gb->io[0x48]);
+		make_palette(obj1_palette, gb->io[0x49]);
+	}
 	for (y = 0; y < GB_SCREEN_H; y++) {
-		int sprite_indices[10], sprite_count = 0;
-		for (i = 0; i < 40 && sprite_count < 10; i++) {
-			int sy = (int)gb->oam[i * 4] - 16;
-			int h = (lcdc & 4) ? 16 : 8;
-			if (y >= sy && y < sy + h) sprite_indices[sprite_count++] = i;
-		}
-		for (x = 0; x < GB_SCREEN_W; x++) {
-			uint8_t c = 0;
-			if (lcdc & 1) {
-				int sx = (x + gb->io[0x43]) & 255;
-				int sy = (y + gb->io[0x42]) & 255;
-				int map = (lcdc & 8) ? 0x1C00 : 0x1800;
-				int base = (lcdc & 0x10) ? 0x0800 : 0x0000;
-				if ((lcdc & 0x20) && y >= gb->io[0x4A] && x >= (int)gb->io[0x4B] - 7) {
-					sx = x - ((int)gb->io[0x4B] - 7);
-					sy = y - gb->io[0x4A];
-					map = (lcdc & 0x40) ? 0x1C00 : 0x1800;
-				}
-				c = tile_pixel(gb, base, gb->vram[map + ((sy >> 3) * 32) + (sx >> 3)], sx & 7, sy & 7);
+		uint16_t *pixels = &gb->pixels[y * GB_SCREEN_W];
+		if (lcdc & 1) {
+			int scx = gb->io[0x43];
+			int scy = (y + gb->io[0x42]) & 255;
+			int map = (lcdc & 8) ? 0x1C00 : 0x1800;
+			int base = (lcdc & 0x10) ? 0x0800 : 0x0000;
+			int window_x = (int)gb->io[0x4B] - 7;
+			if ((lcdc & 0x20) && y >= gb->io[0x4A] && window_x < GB_SCREEN_W) {
+				int split = window_x;
+				if (split < 0) split = 0;
+				render_bg_span(gb, pixels, bg_colors, 0, split, scx, scy, map, base, bg_palette);
+				render_bg_span(gb, pixels, bg_colors, split, GB_SCREEN_W, split - window_x,
+					y - gb->io[0x4A], (lcdc & 0x40) ? 0x1C00 : 0x1800, base, bg_palette);
+			} else {
+				render_bg_span(gb, pixels, bg_colors, 0, GB_SCREEN_W, scx, scy, map, base, bg_palette);
 			}
-			gb->pixels[y * GB_SCREEN_W + x] = shade(gb->io[0x47], c);
-			/* Work backwards so lower OAM indices (higher DMG priority) win. */
-			for (i = sprite_count - 1; i >= 0; i--) {
-				int n = sprite_indices[i], off = n * 4;
-				int sx = (int)gb->oam[off + 1] - 8;
-				int sy = (int)gb->oam[off] - 16;
-				uint8_t flags = gb->oam[off + 3];
-				int dx = x - sx, dy = y - sy, tile = gb->oam[off + 2];
-				uint8_t sc;
-				if (dx < 0 || dx >= 8) continue;
-				if (lcdc & 4) tile &= 0xFE;
-				if (flags & 0x20) dx = 7 - dx;
-				if (flags & 0x40) dy = ((lcdc & 4) ? 15 : 7) - dy;
-				if (dy >= 8) { tile++; dy -= 8; }
-				sc = tile_pixel(gb, 0x0800, tile, dx, dy);
-				if (sc && (!(flags & 0x80) || !c))
-					gb->pixels[y * GB_SCREEN_W + x] = shade(gb->io[(flags & 0x10) ? 0x49 : 0x48], sc);
+		} else {
+			for (x = 0; x < GB_SCREEN_W; x++) {
+				bg_colors[x] = 0;
+				pixels[x] = bg_palette[0];
+			}
+		}
+
+		/* Sprite selection is a scanline operation on the DMG.  Avoid touching OAM
+		 * at all when OBJ rendering is disabled, and retain the first ten OAM hits. */
+		if (lcdc & 2) {
+			int sprite_indices[10], sprite_count = 0;
+			int height = (lcdc & 4) ? 16 : 8;
+			for (i = 0; i < 40 && sprite_count < 10; i++) {
+				int sy = (int)gb->oam[i * 4] - 16;
+				if (y >= sy && y < sy + height) sprite_indices[sprite_count++] = i;
+			}
+			if (sprite_count) {
+				memset(sprite_covered, 0, sizeof(sprite_covered));
+				/* DMG OBJ priority is smaller X first, then lower OAM index. Selection
+				 * remains OAM-ordered above; this insertion sort only orders its ten hits. */
+				for (i = 1; i < sprite_count; i++) {
+					int n = sprite_indices[i];
+					int j = i;
+					while (j > 0 && gb->oam[n * 4 + 1] < gb->oam[sprite_indices[j - 1] * 4 + 1]) {
+						sprite_indices[j] = sprite_indices[j - 1];
+						j--;
+					}
+					sprite_indices[j] = n;
+				}
+				for (i = 0; i < sprite_count; i++) {
+					int n = sprite_indices[i], off = n * 4;
+					int sx = (int)gb->oam[off + 1] - 8;
+					int sy = (int)gb->oam[off] - 16;
+					int tile = gb->oam[off + 2];
+					int dy = y - sy;
+					uint8_t flags = gb->oam[off + 3];
+					uint8_t lo, hi;
+					if (lcdc & 4) tile &= 0xFE;
+					if (flags & 0x40) dy = height - 1 - dy;
+					if (dy >= 8) { tile++; dy -= 8; }
+					lo = gb->vram[tile * 16 + dy * 2];
+					hi = gb->vram[tile * 16 + dy * 2 + 1];
+					for (x = 0; x < 8; x++) {
+						int screen_x = sx + x;
+						int bit = (flags & 0x20) ? x : 7 - x;
+						uint8_t color;
+						if (screen_x < 0 || screen_x >= GB_SCREEN_W || sprite_covered[screen_x]) continue;
+						color = (uint8_t)(((hi >> bit) & 1) << 1 | ((lo >> bit) & 1));
+						if (!color) continue;
+						/* An OBJ behind a nonzero BG pixel still claims OBJ priority, so a
+						 * lower-priority OBJ cannot show through it. */
+						sprite_covered[screen_x] = 1;
+						if (!(flags & 0x80) || !bg_colors[screen_x])
+							pixels[screen_x] = (flags & 0x10) ? obj1_palette[color] : obj0_palette[color];
+					}
+				}
 			}
 		}
 	}
@@ -570,6 +632,7 @@ static void tick(GbEmu *gb, int cycles) {
 int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
 	if (!gb || !rom || rom_size < 0x150) return -1;
 	memset(gb, 0, sizeof(*gb));
+	gb->trace_enabled = 1;
 	gb->rom = rom; gb->rom_size = rom_size; gb->rom_bank = 1;
 	/* State left by the monochrome boot ROM immediately before cartridge entry. */
 	gb->af = 0x01B0; gb->bc = 0x0013; gb->de = 0x00D8; gb->hl = 0x014D;
