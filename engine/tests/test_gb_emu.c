@@ -246,6 +246,28 @@ static void freezes_instruction_history_before_first_rst(void) {
 	assert(gb.trace_count == 0 && gb.trace_frozen == 0 && gb.trace_next == 0);
 }
 
+static void completes_hram_dma_delay(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	/* LD A,$C0; LDH ($46),A; LD A,$28; DEC A; JR NZ,-3; RET.
+	 * This places the delay instructions at $FF86/$FF87, as in the trace. */
+	static const uint8_t dma[] = {0x3E, 0xC0, 0xE0, 0x46, 0x3E, 0x28,
+		0x3D, 0x20, 0xFD, 0xC9};
+	memset(rom, 0, sizeof(rom));
+	rom[0x100] = 0xCD; rom[0x101] = 0x80; rom[0x102] = 0xFF;
+	rom[0x103] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	memcpy(gb.hram, dma, sizeof(dma));
+	gb.io[0x40] = 0;
+	gb.wram[0] = 0x5A;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.fault == 0 && gb.rst38_first_seen == 0);
+	assert(gb.halted == 1 && gb.last_pc == 0x0103);
+	assert(gb.sp == 0xFFFE);
+	assert((gb.af >> 8) == 0);
+	assert(gb.oam[0] == 0x5A);
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
@@ -257,5 +279,6 @@ int main(void) {
 	relative_jumps_use_post_operand_pc();
 	relative_jump_self_loop_and_wrap();
 	freezes_instruction_history_before_first_rst();
+	completes_hram_dma_delay();
 	return 0;
 }

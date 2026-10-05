@@ -297,20 +297,23 @@ int main(int argc, const char **argv) {
 	 * the Game Boy LCD, while screen_game's VSync supplies PS1 display pacing. */
 	pads_init();
 	screen_set_bg(0, 0, 0);
-	int blank_frames = 0;
+	int recursive_rst_frames = 0;
 	for (;;) {
 		uint16_t pad = read_pad0();
 		const uint16_t *pixels = gb_emu_run_frame(&game, game_buttons(pad));
 		if (game.fault)
 			report_game_boy_fault(&game);
-		/* Pokémon should have produced non-white startup video well before
-		 * one emulated second has elapsed. Surface core state instead of
-		 * displaying an unexplained white texture forever. */
-		if (pixels_are_white(pixels)) {
-			if (++blank_frames >= 60)
+		/* White output alone is not a CPU failure: startup/fades and HRAM DMA
+		 * delay routines can legitimately run while the framebuffer is blank.
+		 * Stop only for the observed self-recursive RST $38 signature, sustained
+		 * for 60 frames. Do not use the wrapping RST count as a validity flag. */
+		if (game.rst38_first_seen && game.pc == 0x0038 &&
+		    game.last_pc == 0x0038 && game.last_opcode == 0xFF &&
+		    game.rom[0x0038] == 0xFF && pixels_are_white(pixels)) {
+			if (++recursive_rst_frames >= 60)
 				report_blank_game_boy_video(&game);
 		} else {
-			blank_frames = 0;
+			recursive_rst_frames = 0;
 		}
 		screen_game(pixels);
 	}
