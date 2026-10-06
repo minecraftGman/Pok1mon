@@ -13,24 +13,40 @@
 #define FH 0x20
 #define FC 0x10
 
-#define REG_A(g) ((uint8_t)((g)->af >> 8))
-#define REG_F(g) ((uint8_t)((g)->af & 0xF0))
-#define SET_A(g, v) ((g)->af = (uint16_t)(((uint16_t)(v) << 8) | ((g)->af & 0x00F0)))
-#define SET_F(g, v) ((g)->af = (uint16_t)(((g)->af & 0xFF00) | ((v) & 0xF0)))
-#define REG_B(g) ((uint8_t)((g)->bc >> 8))
-#define REG_C(g) ((uint8_t)(g)->bc)
-#define SET_B(g, v) ((g)->bc = (uint16_t)(((uint16_t)(v) << 8) | ((g)->bc & 0xFF)))
-#define SET_C(g, v) ((g)->bc = (uint16_t)(((g)->bc & 0xFF00) | (v)))
-#define REG_D(g) ((uint8_t)((g)->de >> 8))
-#define REG_E(g) ((uint8_t)(g)->de)
-#define SET_D(g, v) ((g)->de = (uint16_t)(((uint16_t)(v) << 8) | ((g)->de & 0xFF)))
-#define SET_E(g, v) ((g)->de = (uint16_t)(((g)->de & 0xFF00) | (v)))
-#define REG_H(g) ((uint8_t)((g)->hl >> 8))
-#define REG_L(g) ((uint8_t)(g)->hl)
-#define SET_H(g, v) ((g)->hl = (uint16_t)(((uint16_t)(v) << 8) | ((g)->hl & 0xFF)))
-#define SET_L(g, v) ((g)->hl = (uint16_t)(((g)->hl & 0xFF00) | (v)))
+/* reg[] layout: 0=C 1=B 2=E 3=D 4=L 5=H 6=F 7=A (see gb_emu.h). */
+#define REG_A(g) ((g)->reg[7])
+#define REG_F(g) ((uint8_t)((g)->reg[6] & 0xF0))
+#define SET_A(g, v) ((g)->reg[7] = (uint8_t)(v))
+#define SET_F(g, v) ((g)->reg[6] = (uint8_t)((v) & 0xF0))
+#define REG_B(g) ((g)->reg[1])
+#define REG_C(g) ((g)->reg[0])
+#define SET_B(g, v) ((g)->reg[1] = (uint8_t)(v))
+#define SET_C(g, v) ((g)->reg[0] = (uint8_t)(v))
+#define REG_D(g) ((g)->reg[3])
+#define REG_E(g) ((g)->reg[2])
+#define SET_D(g, v) ((g)->reg[3] = (uint8_t)(v))
+#define SET_E(g, v) ((g)->reg[2] = (uint8_t)(v))
+#define REG_H(g) ((g)->reg[5])
+#define REG_L(g) ((g)->reg[4])
+#define SET_H(g, v) ((g)->reg[5] = (uint8_t)(v))
+#define SET_L(g, v) ((g)->reg[4] = (uint8_t)(v))
+
+/* Opcode register field (B,C,D,E,H,L,(HL),A) -> reg[] index; 6 is (HL), handled apart. */
+static const uint8_t reg_index[8] = { 1, 0, 3, 2, 5, 4, 0xFF, 7 };
 
 static uint8_t read8_slow(GbEmu *gb, uint16_t a);
+static void flush_time(GbEmu *gb);
+
+/* I/O registers whose value depends on elapsed time (reads) or that change when
+ * timing is next evaluated (writes): 1 = catch up first, 2 = catch up first and
+ * re-evaluate the next event after this instruction. */
+static const uint8_t time_read_reg[128] = {
+	[0x04] = 1, [0x05] = 1, [0x41] = 1, [0x44] = 1,
+};
+static const uint8_t time_write_reg[128] = {
+	[0x04] = 1, [0x05] = 2, [0x06] = 2, [0x07] = 2,
+	[0x40] = 2, [0x41] = 2, [0x44] = 2, [0x45] = 2,
+};
 static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v);
 
 /* Fast paths: one table lookup for ROM, VRAM, enabled cartridge RAM and WRAM. */
@@ -94,8 +110,17 @@ static uint8_t joyp(GbEmu *gb) {
 }
 
 static uint8_t read8_slow(GbEmu *gb, uint16_t a) {
-	if (a >= 0xFF80 && a < 0xFFFF)
-		return gb->hram[a - 0xFF80];
+	if (a >= 0xFF00) { /* I/O, HRAM, IE: by far the most common non-paged accesses */
+		uint8_t r;
+		if (a >= 0xFF80)
+			return a < 0xFFFF ? gb->hram[a - 0xFF80] : gb->io[0x7F];
+		r = (uint8_t)(a - 0xFF00);
+		if (r == 0x00) return joyp(gb);
+		if (time_read_reg[r]) flush_time(gb);
+		if (r == 0x04) return (uint8_t)(gb->div_counter >> 8);
+		if (r == 0x41) return (uint8_t)(gb->io[r] | 0x80);
+		return gb->io[r];
+	}
 	if (a < 0x4000)
 		return a < gb->rom_size ? gb->rom[a] : 0xFF;
 	if (a < 0x8000) {
@@ -135,6 +160,8 @@ static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
 		gb->hram[a - 0xFF80] = v;
 		return;
 	}
+	if (a >= 0xFF00 && a < 0xFF80)
+		goto io_write;
 	if (a < 0x2000) {
 		gb->ram_enabled = (uint8_t)((v & 0x0F) == 0x0A);
 		remap_eram(gb);
@@ -184,8 +211,13 @@ static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
 	}
 	if (a < 0xFF00)
 		return;
+io_write:
 	if (a < 0xFF80) {
 		uint8_t r = (uint8_t)(a - 0xFF00);
+		if (time_write_reg[r]) {
+			flush_time(gb);
+			if (time_write_reg[r] == 2) gb->next_event = 0; /* re-evaluate after this instruction */
+		}
 		if (r == 0x00) {
 			gb->io[0] = (uint8_t)((gb->io[0] & 0xCF) | (v & 0x30));
 		} else if (r == 0x04) {
@@ -241,20 +273,12 @@ static uint16_t pop16(GbEmu *gb) {
 	return (uint16_t)(lo | ((uint16_t)read8(gb, gb->sp++) << 8));
 }
 
-static uint8_t get_r(GbEmu *gb, int r) {
-	switch (r) {
-	case 0: return REG_B(gb); case 1: return REG_C(gb); case 2: return REG_D(gb);
-	case 3: return REG_E(gb); case 4: return REG_H(gb); case 5: return REG_L(gb);
-	case 6: return read8(gb, gb->hl); default: return REG_A(gb);
-	}
+static inline uint8_t get_r(GbEmu *gb, int r) {
+	return r == 6 ? read8(gb, gb->hl) : gb->reg[reg_index[r]];
 }
-static void set_r(GbEmu *gb, int r, uint8_t v) {
-	switch (r) {
-	case 0: SET_B(gb, v); break; case 1: SET_C(gb, v); break;
-	case 2: SET_D(gb, v); break; case 3: SET_E(gb, v); break;
-	case 4: SET_H(gb, v); break; case 5: SET_L(gb, v); break;
-	case 6: write8(gb, gb->hl, v); break; default: SET_A(gb, v); break;
-	}
+static inline void set_r(GbEmu *gb, int r, uint8_t v) {
+	if (r == 6) write8(gb, gb->hl, v);
+	else gb->reg[reg_index[r]] = v;
 }
 
 static uint8_t inc8(GbEmu *gb, uint8_t a) {
@@ -354,16 +378,18 @@ static int step(GbEmu *gb) {
 	int r, cycles = 4;
 	uint8_t pending = (uint8_t)(gb->io[0x0F] & gb->io[0x7F] & 0x1F);
 
-	if (gb->ime_delay) {
-		if (!--gb->ime_delay) gb->ime = 1;
-	}
-	if (pending) gb->halted = 0;
-	if (gb->ime && pending) {
-		int n;
-		for (n = 0; n < 5; n++) if (pending & (1u << n)) break;
-		gb->ime = 0; gb->io[0x0F] &= (uint8_t)~(1u << n);
-		push16(gb, gb->pc); gb->pc = (uint16_t)(0x40 + n * 8);
-		return 20;
+	if (pending || gb->ime_delay) { /* the overwhelmingly common case skips all of this */
+		if (gb->ime_delay) {
+			if (!--gb->ime_delay) gb->ime = 1;
+		}
+		if (pending) gb->halted = 0;
+		if (gb->ime && pending) {
+			int n;
+			for (n = 0; n < 5; n++) if (pending & (1u << n)) break;
+			gb->ime = 0; gb->io[0x0F] &= (uint8_t)~(1u << n);
+			push16(gb, gb->pc); gb->pc = (uint16_t)(0x40 + n * 8);
+			return 20;
+		}
 	}
 	if (gb->halted) return 4;
 
@@ -763,7 +789,7 @@ static void tick(GbEmu *gb, int cycles) {
 		gb->ppu_counter = (uint16_t)(gb->ppu_counter - 456);
 		if (++gb->io[0x44] == 144) {
 			gb->io[0x0F] |= 1;
-			if (gb->video_dirty) render(gb);
+			if (gb->video_dirty && !gb->skip_render) render(gb);
 			/* Frame pacing is owned by gb_emu_run_frame's fixed cycle budget. */
 		} else if (gb->io[0x44] > 153) {
 			gb->io[0x44] = 0;
@@ -785,6 +811,21 @@ static int halted_idle_cycles(const GbEmu *gb, int remaining) {
 	return cycles > 0 ? cycles : 4;
 }
 
+/* Apply accumulated CPU cycles to the timer/PPU and recompute when the next
+ * observable event (TIMA overflow, PPU mode/LY change) is due.  Between events
+ * nothing the CPU can see changes, so this is exactly equivalent to ticking after
+ * every instruction. */
+static void flush_time(GbEmu *gb) {
+	int c = gb->acc_cycles, t, p;
+	if (c) {
+		gb->acc_cycles = 0;
+		tick(gb, c);
+	}
+	t = cycles_until_timer_overflow(gb);
+	p = cycles_until_ppu_transition(gb);
+	gb->next_event = (gb->ppu_dirty || p < t) ? (gb->ppu_dirty ? 0 : p) : t;
+}
+
 int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
 	if (!gb || !rom || rom_size < 0x150) return -1;
 	memset(gb, 0, sizeof(*gb));
@@ -800,6 +841,7 @@ int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
 	gb->io[0x25] = 0xF3; gb->io[0x26] = 0xF1;
 	remap_all(gb);
 	gb->ppu_dirty = 1; /* first tick must recompute STAT from the power-on value */
+	gb->next_event = 0;
 	gb->io[0x40] = 0x91; gb->io[0x41] = 0x85; gb->io[0x44] = 0; gb->io[0x47] = 0xFC;
 	gb->io[0x48] = 0xFF; gb->io[0x49] = 0xFF; gb->io[0x4A] = 0; gb->io[0x4B] = 0;
 	render(gb);
@@ -812,6 +854,7 @@ const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
 		gb->previous_buttons = buttons;
 	}
 	int elapsed = 0;
+	uint32_t steps = 0, idle = 0;
 
 	gb->buttons = buttons;
 	/* A Game Boy frame is 154 scanlines of 456 CPU cycles.  Waiting only for
@@ -826,15 +869,22 @@ const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
 		 * Let step consume that boundary before batching a HALT, and let step
 		 * handle every enabled request so its wake/service ordering is unchanged. */
 		if (gb->halted && !gb->ime_delay && !pending) {
+			if (gb->acc_cycles) flush_time(gb);
 			cycles = halted_idle_cycles(gb, 70224 - elapsed);
-			tick(gb, cycles);
+			idle += (uint32_t)cycles;
 		} else {
 			cycles = step(gb);
-			tick(gb, cycles);
+			steps++;
 		}
+		gb->acc_cycles += cycles;
+		if (gb->acc_cycles >= gb->next_event)
+			flush_time(gb);
 		elapsed += cycles;
 		if (gb->fault)
 			break;
 	}
+	flush_time(gb); /* leave timer/PPU state current for the caller */
+	gb->frame_steps = steps;
+	gb->frame_idle_cycles = idle;
 	return gb->pixels;
 }

@@ -439,6 +439,24 @@ static void rerenders_only_when_video_state_changes(void) {
 	assert(gb.video_dirty == 0);
 }
 
+/* A frame run with skip_render set must not draw, but must keep the change
+ * pending so the next (drawn) frame still shows it. */
+static void skipped_frames_defer_rendering(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	rom[0x100] = 0x3E; rom[0x101] = 0x07; rom[0x102] = 0xEA; rom[0x103] = 0x00; rom[0x104] = 0x80;
+	rom[0x105] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb.frame_changed = 0;
+	gb.skip_render = 1;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.frame_changed == 0 && gb.video_dirty == 1);
+	gb.skip_render = 0;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.frame_changed == 1 && gb.video_dirty == 0);
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
@@ -457,5 +475,6 @@ int main(void) {
 	renders_scrolled_background_and_window();
 	renders_dmg_sprite_priority_and_disable();
 	rerenders_only_when_video_state_changes();
+	skipped_frames_defer_rendering();
 	return 0;
 }

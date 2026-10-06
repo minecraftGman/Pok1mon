@@ -312,11 +312,31 @@ int main(int argc, const char **argv) {
 	pads_init();
 	screen_set_bg(0, 0, 0);
 	int recursive_rst_frames = 0;
+	/* Real-time pacing.  The PS1 vblank counter is the clock: if emulating a Game
+	 * Boy frame took longer than one refresh, run one extra frame (without drawing
+	 * the skipped one) so game speed stays steady instead of swinging between
+	 * 60/30/20 FPS with every change in per-frame workload.  Capped at two frames
+	 * per presented picture so the display never updates slower than ~15 Hz. */
+	const int vb_base = VSync(-1);
+	int emulated = 0;
 	for (;;) {
 		uint16_t pad = read_pad0();
-		const uint16_t *pixels = gb_emu_run_frame(&game, game_buttons(pad));
-		if (game.fault)
-			report_game_boy_fault(&game);
+		int owed = (VSync(-1) - vb_base) - emulated;
+		const uint16_t *pixels = 0;
+		int n;
+		if (owed < 1) owed = 1;
+		if (owed > 2) {
+			owed = 2;
+			emulated = (VSync(-1) - vb_base) - 2; /* forget unrecoverable backlog */
+		}
+		for (n = 0; n < owed; n++) {
+			game.skip_render = (uint8_t)(n < owed - 1);
+			pixels = gb_emu_run_frame(&game, game_buttons(pad));
+			if (game.fault)
+				report_game_boy_fault(&game);
+		}
+		game.skip_render = 0;
+		emulated += owed;
 		/* White output alone is not a CPU failure: startup/fades and HRAM DMA
 		 * delay routines can legitimately run while the framebuffer is blank.
 		 * Stop only for the observed self-recursive RST $38 signature, sustained

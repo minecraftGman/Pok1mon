@@ -37,7 +37,13 @@ typedef struct {
 	uint8_t oam[0xA0];
 	uint8_t io[0x80];
 	uint8_t hram[0x7F];
-	uint16_t af, bc, de, hl, sp, pc;
+	/* 16-bit pairs alias their 8-bit halves (both targets are little-endian):
+	 * reg[] = C,B,E,D,L,H,F,A.  Byte access is then a single load/store. */
+	union {
+		struct { uint16_t bc, de, hl, af; };
+		uint8_t reg[8];
+	};
+	uint16_t sp, pc;
 	uint16_t div_counter;
 	uint16_t timer_counter;
 	uint16_t ppu_counter;
@@ -82,9 +88,17 @@ typedef struct {
 	 * the common ROM/WRAM/VRAM access is one table lookup instead of a compare chain. */
 	const uint8_t *rpage[256];
 	uint8_t *wpage[256];
+	/* Lazy timing: CPU cycles are accumulated and the timer/PPU only caught up
+	 * (flush_time) when an event is due or a time-dependent register is accessed. */
+	int32_t acc_cycles;  /* executed but not yet applied to timer/PPU */
+	int32_t next_event;  /* cycles until the next timer overflow / PPU transition */
 	uint8_t ppu_dirty;    /* STAT/LY/LYC/LCDC changed: re-evaluate the STAT line next tick. */
 	uint8_t video_dirty;  /* VRAM/OAM/LCD registers changed since the last render. */
+	uint8_t skip_render;  /* frontend is catching up: leave video_dirty set, draw only the last frame */
 	uint8_t frame_changed;/* pixels[] was re-rendered; the frontend clears it after upload. */
+	/* Profiling for the on-screen HUD: work done by the last gb_emu_run_frame(). */
+	uint32_t frame_steps;      /* CPU instructions interpreted */
+	uint32_t frame_idle_cycles;/* cycles fast-forwarded while HALTed */
 	uint16_t pixels[GB_SCREEN_W * GB_SCREEN_H] __attribute__((aligned(4)));
 } GbEmu;
 
