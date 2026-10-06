@@ -102,10 +102,20 @@ static int last_flip_vb;
 
 static void screen_flip(void) {
 	DrawSync(0);
-	VSync(0);
-	while (VSync(-1) - last_flip_vb < pace_vblanks)
-		VSync(0);
-	last_flip_vb = VSync(-1);
+	{
+		/* Present only on a vblank edge, at least pace_vblanks after the last
+		 * flip.  VSync(-1) is the SDK's vblank counter; it only changes inside the
+		 * vblank interrupt, so waiting for it to reach a target lands exactly on an
+		 * edge.  If the frame is already late, wait for the next edge rather than
+		 * switching buffers mid-scan, which shows up as horizontal tearing. */
+		int target = last_flip_vb + pace_vblanks;
+		int now = VSync(-1);
+		if (now >= target)
+			target = now + 1;
+		while (VSync(-1) < target)
+			;
+		last_flip_vb = VSync(-1);
+	}
 
 	Frame *draw = &screen.frames[screen.cur];
 	Frame *disp = &screen.frames[screen.cur ^ 1];
@@ -130,8 +140,13 @@ static void screen_game(const uint16_t *pixels, int upload) {
 
 	/* The texture lives in its own VRAM area, so an unchanged Game Boy frame
 	 * (idle text box, waiting on input) needs no 46 KiB re-upload. */
-	if (upload)
+	if (upload) {
+		/* The previous frame's quad is still being drawn from this texture until
+		 * the GPU goes idle; overwriting it now would mix two Game Boy frames in
+		 * the picture that is about to be displayed. */
+		DrawSync(0);
 		LoadImage(&texture, (uint32_t *)pixels);
+	}
 	setPolyFT4(quad);
 	setRGB0(quad, 128, 128, 128);
 	setXY4(quad, GAME_X, GAME_Y, GAME_X + GAME_W, GAME_Y,
