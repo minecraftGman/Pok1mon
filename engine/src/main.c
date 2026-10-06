@@ -111,14 +111,17 @@ static void screen_flip(void) {
 /* Upload one Game Boy frame and present it at 240x216 inside the PS1's
  * 320x240 display, rather than stretching it across the entire output. The whole source image is a single 16-bit texture, so
  * gameplay costs one GPU primitive per frame rather than one per pixel. */
-static void screen_game(const uint16_t *pixels) {
+static void screen_game(const uint16_t *pixels, int upload) {
 	RECT texture = { GB_TEX_X, GB_TEX_Y, GB_SCREEN_W, GB_SCREEN_H };
 	Frame *f = &screen.frames[screen.cur];
 	/* A textured quad carries its own texture-page field. SPRT primitives do
 	 * not, which would otherwise leave the display using the font's page. */
 	POLY_FT4 *quad = (POLY_FT4 *)screen.next;
 
-	LoadImage(&texture, (uint32_t *)pixels);
+	/* The texture lives in its own VRAM area, so an unchanged Game Boy frame
+	 * (idle text box, waiting on input) needs no 46 KiB re-upload. */
+	if (upload)
+		LoadImage(&texture, (uint32_t *)pixels);
 	setPolyFT4(quad);
 	setRGB0(quad, 128, 128, 128);
 	setXY4(quad, GAME_X, GAME_Y, GAME_X + GAME_W, GAME_Y,
@@ -326,7 +329,8 @@ int main(int argc, const char **argv) {
 		} else {
 			recursive_rst_frames = 0;
 		}
-		screen_game(pixels);
+		screen_game(pixels, game.frame_changed);
+		game.frame_changed = 0;
 	}
 	return 0;
 }

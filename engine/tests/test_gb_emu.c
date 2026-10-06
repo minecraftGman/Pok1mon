@@ -369,6 +369,7 @@ static void renders_scrolled_background_and_window(void) {
 	gb.io[0x47] = 0xE4;
 	gb.io[0x4A] = 10;
 	gb.io[0x4B] = 12; /* Window begins at screen X 5. */
+	gb.video_dirty = 1; /* Direct host pokes bypass write8's change tracking. */
 	pixels = gb_emu_run_frame(&gb, 0);
 	assert(pixels == gb.pixels);
 	assert(pixels[9 * GB_SCREEN_W] == 0x0000);       /* BG source X 3, color 3. */
@@ -401,12 +402,41 @@ static void renders_dmg_sprite_priority_and_disable(void) {
 	gb.oam[4] = 16; gb.oam[5] = 34; gb.oam[6] = 2;
 	/* A nontransparent OBJ behind a nonzero BG pixel must not replace the BG. */
 	gb.oam[8] = 16; gb.oam[9] = 48; gb.oam[10] = 2; gb.oam[11] = 0x80;
+	gb.video_dirty = 1; /* Direct host pokes bypass write8's change tracking. */
 	pixels = gb_emu_run_frame(&gb, 0);
 	assert(pixels[30] == 0x0000); /* Smaller-X entry 1 (color 3), not entry 0. */
 	assert(pixels[40] == 0x56B5); /* BG color 1 remains in front of entry 2. */
 	gb.io[0x40] &= (uint8_t)~2;
+	gb.video_dirty = 1;
 	pixels = gb_emu_run_frame(&gb, 0);
 	assert(pixels[30] == 0x56B5); /* OBJ disable removes every sprite overlay. */
+}
+
+/* Frames with no VRAM/OAM/LCD-register change must not be re-rendered (the PS1
+ * frontend then also skips the texture upload); any real change must be. */
+static void rerenders_only_when_video_state_changes(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* LD A,$00; LD ($9800),A  (same value as power-on: no change)
+	 * LD A,$07; LD ($8000),A  (new tile data: change)  ; HALT */
+	rom[0x100] = 0x3E; rom[0x101] = 0x00; rom[0x102] = 0xEA; rom[0x103] = 0x00; rom[0x104] = 0x98;
+	rom[0x105] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	assert(gb.frame_changed == 1); /* init renders once */
+	gb.frame_changed = 0;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.frame_changed == 0); /* identical VRAM write: no re-render */
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.frame_changed == 0); /* idle frame: still nothing to draw */
+	memset(rom, 0, sizeof(rom));
+	rom[0x100] = 0x3E; rom[0x101] = 0x07; rom[0x102] = 0xEA; rom[0x103] = 0x00; rom[0x104] = 0x80;
+	rom[0x105] = 0x76;
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb.frame_changed = 0;
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.frame_changed == 1); /* real VRAM change is rendered */
+	assert(gb.video_dirty == 0);
 }
 
 int main(void) {
@@ -426,5 +456,6 @@ int main(void) {
 	advances_high_frequency_timer_while_halted();
 	renders_scrolled_background_and_window();
 	renders_dmg_sprite_priority_and_disable();
+	rerenders_only_when_video_state_changes();
 	return 0;
 }

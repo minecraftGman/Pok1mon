@@ -30,8 +30,54 @@
 #define SET_H(g, v) ((g)->hl = (uint16_t)(((uint16_t)(v) << 8) | ((g)->hl & 0xFF)))
 #define SET_L(g, v) ((g)->hl = (uint16_t)(((g)->hl & 0xFF00) | (v)))
 
-static uint8_t read8(GbEmu *gb, uint16_t a);
-static void write8(GbEmu *gb, uint16_t a, uint8_t v);
+static uint8_t read8_slow(GbEmu *gb, uint16_t a);
+static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v);
+
+/* Fast paths: one table lookup for ROM, VRAM, enabled cartridge RAM and WRAM. */
+static inline uint8_t read8(GbEmu *gb, uint16_t a) {
+	const uint8_t *p = gb->rpage[a >> 8];
+	return p ? p[a & 0xFF] : read8_slow(gb, a);
+}
+static inline void write8(GbEmu *gb, uint16_t a, uint8_t v) {
+	uint8_t *p = gb->wpage[a >> 8];
+	if (p) p[a & 0xFF] = v;
+	else write8_slow(gb, a, v);
+}
+
+static void remap_rom(GbEmu *gb) {
+	size_t base = (size_t)gb->rom_bank * 0x4000u;
+	int i;
+	for (i = 0; i < 0x40; i++) {
+		size_t lo = (size_t)i * 0x100u, hi = base + lo;
+		gb->rpage[i] = lo + 0x100u <= gb->rom_size ? gb->rom + lo : NULL;
+		gb->rpage[0x40 + i] = hi + 0x100u <= gb->rom_size ? gb->rom + hi : NULL;
+	}
+}
+
+static void remap_eram(GbEmu *gb) {
+	int i;
+	int on = gb->ram_enabled && gb->ram_bank <= 3;
+	for (i = 0; i < 0x20; i++) {
+		uint8_t *p = on ? &gb->eram[(size_t)gb->ram_bank * 0x2000u + (size_t)i * 0x100u] : NULL;
+		gb->rpage[0xA0 + i] = p;
+		gb->wpage[0xA0 + i] = p;
+	}
+}
+
+static void remap_all(GbEmu *gb) {
+	int i;
+	remap_rom(gb);
+	remap_eram(gb);
+	for (i = 0; i < 0x20; i++) {
+		gb->rpage[0x80 + i] = &gb->vram[i * 0x100]; /* VRAM reads; writes stay on the dirty-tracked path */
+		gb->rpage[0xC0 + i] = &gb->wram[i * 0x100];
+		gb->wpage[0xC0 + i] = &gb->wram[i * 0x100];
+	}
+	for (i = 0; i < 0x1E; i++) { /* echo RAM $E000-$FDFF */
+		gb->rpage[0xE0 + i] = &gb->wram[i * 0x100];
+		gb->wpage[0xE0 + i] = &gb->wram[i * 0x100];
+	}
+}
 
 static void write16(GbEmu *gb, uint16_t a, uint16_t v) {
 	write8(gb, a, (uint8_t)v);
@@ -47,7 +93,9 @@ static uint8_t joyp(GbEmu *gb) {
 	return out;
 }
 
-static uint8_t read8(GbEmu *gb, uint16_t a) {
+static uint8_t read8_slow(GbEmu *gb, uint16_t a) {
+	if (a >= 0xFF80 && a < 0xFFFF)
+		return gb->hram[a - 0xFF80];
 	if (a < 0x4000)
 		return a < gb->rom_size ? gb->rom[a] : 0xFF;
 	if (a < 0x8000) {
@@ -82,26 +130,36 @@ static uint8_t read8(GbEmu *gb, uint16_t a) {
 	return gb->io[0x7F];
 }
 
-static void write8(GbEmu *gb, uint16_t a, uint8_t v) {
+static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
+	if (a >= 0xFF80 && a < 0xFFFF) {
+		gb->hram[a - 0xFF80] = v;
+		return;
+	}
 	if (a < 0x2000) {
 		gb->ram_enabled = (uint8_t)((v & 0x0F) == 0x0A);
+		remap_eram(gb);
 		return;
 	}
 	if (a < 0x4000) {
 		gb->rom_bank = (uint8_t)(v & 0x7F);
 		if (!gb->rom_bank) gb->rom_bank = 1;
+		remap_rom(gb);
 		return;
 	}
 	if (a < 0x6000) {
 		/* 0-3 select cartridge RAM.  08-0C are MBC3 RTC registers; Red/Blue
 		 * can run without wall-clock support, so they read as an unavailable bank. */
 		gb->ram_bank = v;
+		remap_eram(gb);
 		return;
 	}
 	if (a < 0x8000)
 		return; /* MBC3 RTC latch: no-op in this non-persistent runtime. */
 	if (a < 0xA000) {
-		gb->vram[a - 0x8000] = v;
+		if (gb->vram[a - 0x8000] != v) {
+			gb->vram[a - 0x8000] = v;
+			gb->video_dirty = 1;
+		}
 		return;
 	}
 	if (a < 0xC000) {
@@ -118,7 +176,10 @@ static void write8(GbEmu *gb, uint16_t a, uint8_t v) {
 		return;
 	}
 	if (a < 0xFEA0) {
-		gb->oam[a - 0xFE00] = v;
+		if (gb->oam[a - 0xFE00] != v) {
+			gb->oam[a - 0xFE00] = v;
+			gb->video_dirty = 1;
+		}
 		return;
 	}
 	if (a < 0xFF00)
@@ -132,15 +193,29 @@ static void write8(GbEmu *gb, uint16_t a, uint8_t v) {
 		} else if (r == 0x44) {
 			gb->io[r] = 0;
 			gb->ppu_counter = 0;
+			gb->ppu_dirty = 1;
 		} else if (r == 0x46) {
 			uint16_t src = (uint16_t)v << 8;
 			int i;
 			gb->io[r] = v;
-			for (i = 0; i < 0xA0; i++)
-				gb->oam[i] = read8(gb, (uint16_t)(src + i));
+			for (i = 0; i < 0xA0; i++) {
+				uint8_t b = read8(gb, (uint16_t)(src + i));
+				if (gb->oam[i] != b) {
+					gb->oam[i] = b;
+					gb->video_dirty = 1;
+				}
+			}
 		} else if (r == 0x41) {
 			gb->io[r] = (uint8_t)((gb->io[r] & 0x07) | (v & 0x78));
+			gb->ppu_dirty = 1;
 		} else {
+			/* LCDC, scroll, palettes and window position feed render(); LCDC and
+			 * LYC also feed the STAT line. Compare so rewrites of the same value
+			 * (which the game does every frame) don't force a re-render. */
+			if (r >= 0x40 && r <= 0x4B && gb->io[r] != v) {
+				gb->video_dirty = 1;
+				if (r == 0x40 || r == 0x45) gb->ppu_dirty = 1;
+			}
 			gb->io[r] = v;
 		}
 		return;
@@ -332,6 +407,7 @@ static int step(GbEmu *gb) {
 		}
 		return (op & 7) == 6 ? 8 : 4;
 	}
+	if (op < 0x40) { /* every pattern below needs bits 7:6 clear */
 	if ((op & 0xC7) == 0x04) { r = (op >> 3) & 7; set_r(gb, r, inc8(gb, get_r(gb, r))); return r == 6 ? 12 : 4; }
 	if ((op & 0xC7) == 0x05) { r = (op >> 3) & 7; set_r(gb, r, dec8(gb, get_r(gb, r))); return r == 6 ? 12 : 4; }
 	if ((op & 0xC7) == 0x06) { r = (op >> 3) & 7; set_r(gb, r, fetch8(gb)); return r == 6 ? 12 : 8; }
@@ -339,6 +415,7 @@ static int step(GbEmu *gb) {
 	if ((op & 0xCF) == 0x03) { switch ((op >> 4) & 3) { case 0: gb->bc++; break; case 1: gb->de++; break; case 2: gb->hl++; break; default: gb->sp++; break; } return 8; }
 	if ((op & 0xCF) == 0x0B) { switch ((op >> 4) & 3) { case 0: gb->bc--; break; case 1: gb->de--; break; case 2: gb->hl--; break; default: gb->sp--; break; } return 8; }
 	if ((op & 0xCF) == 0x09) { switch ((op >> 4) & 3) { case 0: nn=gb->bc; break; case 1: nn=gb->de; break; case 2: nn=gb->hl; break; default: nn=gb->sp; break; } add_hl(gb, nn); return 8; }
+		}
 
 	switch (op) {
 	case 0x00: break;
@@ -490,7 +567,7 @@ static void render_bg_span(GbEmu *gb, uint16_t *pixels, uint8_t *colors,
 	}
 }
 
-static void render(GbEmu *gb) {
+static void render_frame(GbEmu *gb) {
 	uint16_t bg_palette[4], obj0_palette[4], obj1_palette[4];
 	uint8_t bg_colors[GB_SCREEN_W], sprite_covered[GB_SCREEN_W];
 	int x, y, i;
@@ -582,6 +659,12 @@ static void render(GbEmu *gb) {
 	}
 }
 
+static void render(GbEmu *gb) {
+	render_frame(gb);
+	gb->video_dirty = 0;
+	gb->frame_changed = 1;
+}
+
 static void update_stat(GbEmu *gb) {
 	uint8_t stat = (uint8_t)(gb->io[0x41] & 0x78);
 	uint8_t mode;
@@ -662,20 +745,32 @@ static void tick(GbEmu *gb, int cycles) {
 	gb->div_counter = (uint16_t)(gb->div_counter + cycles);
 	tick_timer(gb, cycles);
 	if (!(gb->io[0x40] & 0x80)) {
-		gb->io[0x44] = 0; gb->ppu_counter = 0; update_stat(gb); return;
+		gb->io[0x44] = 0; gb->ppu_counter = 0; update_stat(gb); gb->ppu_dirty = 0; return;
+	}
+	{
+		/* Mode and LY only change at 80/252/456 within a line, and update_stat is
+		 * idempotent in between, so skip it unless a boundary is crossed or a
+		 * STAT-relevant register was written. */
+		int pc = gb->ppu_counter, total = pc + cycles;
+		int next = pc < 80 ? 80 : (pc < 252 ? 252 : 456);
+		if (total < next && !gb->ppu_dirty) {
+			gb->ppu_counter = (uint16_t)total;
+			return;
+		}
 	}
 	gb->ppu_counter = (uint16_t)(gb->ppu_counter + cycles);
 	while (gb->ppu_counter >= 456) {
 		gb->ppu_counter = (uint16_t)(gb->ppu_counter - 456);
 		if (++gb->io[0x44] == 144) {
 			gb->io[0x0F] |= 1;
-			render(gb);
+			if (gb->video_dirty) render(gb);
 			/* Frame pacing is owned by gb_emu_run_frame's fixed cycle budget. */
 		} else if (gb->io[0x44] > 153) {
 			gb->io[0x44] = 0;
 		}
 	}
 	update_stat(gb);
+	gb->ppu_dirty = 0;
 }
 
 /* A halted CPU normally costs one host dispatch every four cycles.  Advance it
@@ -703,6 +798,8 @@ int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
 	gb->io[0x16] = 0x3F; gb->io[0x19] = 0xBF; gb->io[0x1A] = 0x7F; gb->io[0x1C] = 0x9F;
 	gb->io[0x1E] = 0xBF; gb->io[0x20] = 0xFF; gb->io[0x23] = 0xBF; gb->io[0x24] = 0x77;
 	gb->io[0x25] = 0xF3; gb->io[0x26] = 0xF1;
+	remap_all(gb);
+	gb->ppu_dirty = 1; /* first tick must recompute STAT from the power-on value */
 	gb->io[0x40] = 0x91; gb->io[0x41] = 0x85; gb->io[0x44] = 0; gb->io[0x47] = 0xFC;
 	gb->io[0x48] = 0xFF; gb->io[0x49] = 0xFF; gb->io[0x4A] = 0; gb->io[0x4B] = 0;
 	render(gb);

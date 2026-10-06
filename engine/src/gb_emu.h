@@ -77,6 +77,14 @@ typedef struct {
 	GbTrace trace[GB_TRACE_LEN];
 	uint8_t trace_next, trace_count, trace_frozen;
 	uint8_t trace_enabled; /* Host diagnostics default on; PS1 release disables it. */
+	/* Performance state.  rpage/wpage map each 256-byte page of the 64 KiB address
+	 * space straight to host memory (NULL = take the slow, fully-checked path), so
+	 * the common ROM/WRAM/VRAM access is one table lookup instead of a compare chain. */
+	const uint8_t *rpage[256];
+	uint8_t *wpage[256];
+	uint8_t ppu_dirty;    /* STAT/LY/LYC/LCDC changed: re-evaluate the STAT line next tick. */
+	uint8_t video_dirty;  /* VRAM/OAM/LCD registers changed since the last render. */
+	uint8_t frame_changed;/* pixels[] was re-rendered; the frontend clears it after upload. */
 	uint16_t pixels[GB_SCREEN_W * GB_SCREEN_H] __attribute__((aligned(4)));
 } GbEmu;
 
