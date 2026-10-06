@@ -30,3 +30,16 @@ CI does this automatically and the Rust builder embeds the result. Locally:
 
 Then `cargo build --release` in the repo root bundles `engine/build/engine.exe` into the builder.
 To use an engine from another location: `PKMN_ENGINE_EXE=/path/engine.exe cargo build`.
+
+## Performance readout
+
+Press **L1 + R1** together while the game is running to toggle a one-line HUD:
+
+`VB n ST nnnnn ID nnn RD n`
+
+- `VB` – display refreshes the previous frame took (2 = locked 30 FPS, 3 = 20, 4 = 15).
+- `ST` – Game Boy instructions interpreted that frame.
+- `ID` – percentage of the frame the Game Boy CPU spent in HALT (idle).
+- `RD` – 1 if the picture was re-rendered and uploaded, 0 if the previous frame was reused.
+
+Frames are presented on a fixed 30 Hz grid; a frame that takes longer than two refreshes drops to the next grid step.

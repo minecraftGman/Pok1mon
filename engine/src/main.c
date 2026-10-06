@@ -93,9 +93,19 @@ static void text(int x, int y, const char *s) {
 	screen.next = (uint8_t *) FntSort(&f->ot[0], screen.next, x, y, s);
 }
 
+/* Minimum number of display refreshes between presented frames: 1 for menus,
+ * 2 (a locked 30 Hz) while the game runs.  The flip always lands on a vblank, so
+ * the picture never tears, and a frame that fits in the budget is held until the
+ * boundary rather than shown early. */
+static int pace_vblanks = 1;
+static int last_flip_vb;
+
 static void screen_flip(void) {
 	DrawSync(0);
 	VSync(0);
+	while (VSync(-1) - last_flip_vb < pace_vblanks)
+		VSync(0);
+	last_flip_vb = VSync(-1);
 
 	Frame *draw = &screen.frames[screen.cur];
 	Frame *disp = &screen.frames[screen.cur ^ 1];
@@ -189,6 +199,14 @@ static void hex_at(char *out, int offset, uint16_t value, int digits) {
 	for (i = digits - 1; i >= 0; i--) {
 		out[offset + i] = digits_hex[value & 0x0F];
 		value >>= 4;
+	}
+}
+
+static void dec_at(char *out, int offset, uint32_t value, int digits) {
+	int i;
+	for (i = digits - 1; i >= 0; i--) {
+		out[offset + i] = (char)('0' + value % 10u);
+		value /= 10u;
 	}
 }
 
@@ -312,31 +330,20 @@ int main(int argc, const char **argv) {
 	pads_init();
 	screen_set_bg(0, 0, 0);
 	int recursive_rst_frames = 0;
-	/* Real-time pacing.  The PS1 vblank counter is the clock: if emulating a Game
-	 * Boy frame took longer than one refresh, run one extra frame (without drawing
-	 * the skipped one) so game speed stays steady instead of swinging between
-	 * 60/30/20 FPS with every change in per-frame workload.  Capped at two frames
-	 * per presented picture so the display never updates slower than ~15 Hz. */
-	const int vb_base = VSync(-1);
-	int emulated = 0;
+	/* One Game Boy frame per presented frame, presented on a fixed 30 Hz grid. */
+	pace_vblanks = 2;
+	int hud_on = 0, hud_combo_prev = 0, last_present_vb = VSync(-1);
+	int hud_vb = 0, hud_render = 0;
+	uint32_t hud_steps = 0, hud_idle = 0;
 	for (;;) {
 		uint16_t pad = read_pad0();
-		int owed = (VSync(-1) - vb_base) - emulated;
-		const uint16_t *pixels = 0;
-		int n;
-		if (owed < 1) owed = 1;
-		if (owed > 2) {
-			owed = 2;
-			emulated = (VSync(-1) - vb_base) - 2; /* forget unrecoverable backlog */
-		}
-		for (n = 0; n < owed; n++) {
-			game.skip_render = (uint8_t)(n < owed - 1);
-			pixels = gb_emu_run_frame(&game, game_buttons(pad));
-			if (game.fault)
-				report_game_boy_fault(&game);
-		}
-		game.skip_render = 0;
-		emulated += owed;
+		int combo = ((uint16_t)~pad & (PAD_L1 | PAD_R1)) == (PAD_L1 | PAD_R1);
+		if (combo && !hud_combo_prev)
+			hud_on ^= 1; /* L1+R1 toggles the performance readout */
+		hud_combo_prev = combo;
+		const uint16_t *pixels = gb_emu_run_frame(&game, game_buttons(pad));
+		if (game.fault)
+			report_game_boy_fault(&game);
 		/* White output alone is not a CPU failure: startup/fades and HRAM DMA
 		 * delay routines can legitimately run while the framebuffer is blank.
 		 * Stop only for the observed self-recursive RST $38 signature, sustained
@@ -349,8 +356,27 @@ int main(int argc, const char **argv) {
 		} else {
 			recursive_rst_frames = 0;
 		}
+		hud_steps = game.frame_steps;
+		hud_idle = game.frame_idle_cycles;
+		hud_render = game.frame_changed;
+		if (hud_on) {
+			/* VB = display refreshes the previous frame took (2 = 30 FPS, 3 = 20, 4 = 15);
+			 * ST = Game Boy instructions interpreted; ID = % of the frame spent HALTed;
+			 * RD = 1 if the picture was re-rendered and uploaded. */
+			char line[40] = "VB 0 ST 00000 ID 000 RD 0";
+			line[3] = (char)('0' + (hud_vb > 9 ? 9 : hud_vb));
+			dec_at(line, 8, hud_steps, 5);
+			dec_at(line, 17, hud_idle * 100u / 70224u, 3);
+			line[24] = (char)('0' + (hud_render ? 1 : 0));
+			text(8, 8, line);
+		}
 		screen_game(pixels, game.frame_changed);
 		game.frame_changed = 0;
+		{
+			int now = VSync(-1);
+			hud_vb = now - last_present_vb;
+			last_present_vb = now;
+		}
 	}
 	return 0;
 }

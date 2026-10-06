@@ -184,8 +184,15 @@ static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
 		return; /* MBC3 RTC latch: no-op in this non-persistent runtime. */
 	if (a < 0xA000) {
 		if (gb->vram[a - 0x8000] != v) {
-			gb->vram[a - 0x8000] = v;
+			unsigned off = a - 0x8000u;
+			gb->vram[off] = v;
 			gb->video_dirty = 1;
+			if (off < 0x1800) { /* tile data */
+				gb->bg_tile_dirty[off >> 4] = 1;
+				gb->bg_any_tile_dirty = 1;
+			} else if (((off >= 0x1C00) ? 1 : 0) == gb->bg_cached_map) { /* cached tile map */
+				gb->bg_cell_dirty[off & 0x3FF] = 1;
+			}
 		}
 		return;
 	}
@@ -372,11 +379,10 @@ static int cb_step(GbEmu *gb) {
 	set_r(gb, r, v); return r == 6 ? 16 : 8;
 }
 
-static int step(GbEmu *gb) {
+static int step(GbEmu *gb, uint8_t pending) {
 	uint8_t op, v;
 	uint16_t nn, op_pc;
 	int r, cycles = 4;
-	uint8_t pending = (uint8_t)(gb->io[0x0F] & gb->io[0x7F] & 0x1F);
 
 	if (pending || gb->ime_delay) { /* the overwhelmingly common case skips all of this */
 		if (gb->ime_delay) {
@@ -419,12 +425,12 @@ static int step(GbEmu *gb) {
 	 * on hardware without changing emulation behaviour. */
 	gb->last_pc = op_pc;
 	gb->last_opcode = op;
-	if (op >= 0x40 && op <= 0x7F) {
+	if ((op & 0xC0) == 0x40) {
 		if (op == 0x76) { gb->halted = 1; return 4; }
 		set_r(gb, (op >> 3) & 7, get_r(gb, op & 7));
 		return (((op >> 3) & 7) == 6 || (op & 7) == 6) ? 8 : 4;
 	}
-	if (op >= 0x80 && op <= 0xBF) {
+	if ((op & 0xC0) == 0x80) {
 		v = get_r(gb, op & 7);
 		switch ((op >> 3) & 7) {
 		case 0: add_a(gb, v, 0); break; case 1: add_a(gb, v, (uint8_t)((REG_F(gb) & FC) != 0)); break;
@@ -593,11 +599,81 @@ static void render_bg_span(GbEmu *gb, uint16_t *pixels, uint8_t *colors,
 	}
 }
 
+typedef uint32_t __attribute__((may_alias)) u32_alias;
+
+/* Copy n 16-bit pixels, a word at a time when both pointers allow it. */
+static inline void copy16(uint16_t *d, const uint16_t *s, int n) {
+	if ((((uintptr_t)d | (uintptr_t)s) & 3u) == 0) {
+		u32_alias *dw = (u32_alias *)d;
+		const u32_alias *sw = (const u32_alias *)s;
+		int w = n >> 1;
+		while (w >= 4) {
+			dw[0] = sw[0]; dw[1] = sw[1]; dw[2] = sw[2]; dw[3] = sw[3];
+			dw += 4; sw += 4; w -= 4;
+		}
+		while (w-- > 0) *dw++ = *sw++;
+		if (n & 1) d[n - 1] = s[n - 1];
+	} else {
+		while (n-- > 0) *d++ = *s++;
+	}
+}
+
+/* Copy `count` pixels of a cached 256-wide BG row starting at column sx (wrapping). */
+static inline void copy_bg_line(uint16_t *dst, const uint16_t *row, int sx, int count) {
+	int first;
+	sx &= 255;
+	first = 256 - sx;
+	if (first > count) first = count;
+	copy16(dst, row + sx, first);
+	if (first < count) copy16(dst + first, row, count - first);
+}
+
+/* Bring bg_cache up to date for the BG map/tile-base/palette currently selected. */
+static void bg_cache_refresh(GbEmu *gb, int map, int base, const uint16_t palette[4]) {
+	uint8_t msel = (uint8_t)(map != 0x1800), bsel = (uint8_t)(base != 0), bgp = gb->io[0x47];
+	int i;
+	if (gb->bg_all_dirty || msel != gb->bg_cached_map || bsel != gb->bg_cached_base ||
+	    bgp != gb->bg_cached_bgp) {
+		memset(gb->bg_cell_dirty, 1, sizeof(gb->bg_cell_dirty));
+		memset(gb->bg_tile_dirty, 0, sizeof(gb->bg_tile_dirty));
+		gb->bg_any_tile_dirty = 0;
+		gb->bg_all_dirty = 0;
+		gb->bg_cached_map = msel; gb->bg_cached_base = bsel; gb->bg_cached_bgp = bgp;
+	} else if (gb->bg_any_tile_dirty) {
+		/* Tile graphics changed (e.g. animated water): redraw the cells that use them. */
+		for (i = 0; i < 1024; i++) {
+			uint8_t tile = gb->vram[map + i];
+			int idx = bsel ? tile : 256 + (int)(int8_t)tile;
+			if (gb->bg_tile_dirty[idx]) gb->bg_cell_dirty[i] = 1;
+		}
+		memset(gb->bg_tile_dirty, 0, sizeof(gb->bg_tile_dirty));
+		gb->bg_any_tile_dirty = 0;
+	}
+	for (i = 0; i < 1024; i++) {
+		uint8_t tile;
+		int addr, row, b;
+		uint16_t *dst;
+		if (!gb->bg_cell_dirty[i]) continue;
+		gb->bg_cell_dirty[i] = 0;
+		tile = gb->vram[map + i];
+		addr = bsel ? tile * 16 : (int)(int8_t)tile * 16 + 0x1000;
+		dst = &gb->bg_cache[(i >> 5) * 8 * 256 + (i & 31) * 8];
+		for (row = 0; row < 8; row++, dst += 256) {
+			uint8_t lo = gb->vram[addr + row * 2], hi = gb->vram[addr + row * 2 + 1];
+			for (b = 0; b < 8; b++)
+				dst[b] = palette[(((hi >> (7 - b)) & 1) << 1) | ((lo >> (7 - b)) & 1)];
+		}
+	}
+}
+
 static void render_frame(GbEmu *gb) {
 	uint16_t bg_palette[4], obj0_palette[4], obj1_palette[4];
-	uint8_t bg_colors[GB_SCREEN_W], sprite_covered[GB_SCREEN_W];
-	int x, y, i;
+	uint8_t bg_colors[GB_SCREEN_W];
+	uint32_t covered_words[GB_SCREEN_W / 4];
+	uint8_t *sprite_covered = (uint8_t *)covered_words;
+	int x, y, i, v, visible[40], visible_count = 0;
 	uint8_t lcdc = gb->io[0x40];
+	int height = (lcdc & 4) ? 16 : 8;
 	if (!(lcdc & 0x80)) {
 		for (i = 0; i < GB_SCREEN_W * GB_SCREEN_H; i++) gb->pixels[i] = 0x7FFF;
 		return;
@@ -607,17 +683,55 @@ static void render_frame(GbEmu *gb) {
 		make_palette(obj0_palette, gb->io[0x48]);
 		make_palette(obj1_palette, gb->io[0x49]);
 	}
+	/* Most of the 40 OAM entries are normally parked off-screen.  Find the ones that
+	 * can touch any scanline once, in OAM order, instead of testing all 40 per line. */
+	if (lcdc & 2) {
+		for (i = 0; i < 40; i++) {
+			int sy = (int)gb->oam[i * 4] - 16;
+			if (sy + height > 0 && sy < GB_SCREEN_H) visible[visible_count++] = i;
+		}
+	}
+	if (lcdc & 1)
+		bg_cache_refresh(gb, (lcdc & 8) ? 0x1C00 : 0x1800, (lcdc & 0x10) ? 0x0800 : 0x0000, bg_palette);
 	for (y = 0; y < GB_SCREEN_H; y++) {
 		uint16_t *pixels = &gb->pixels[y * GB_SCREEN_W];
+		int sprite_indices[10], sprite_count = 0, bg_priority = 0;
+
+		/* Sprite selection is a scanline operation on the DMG.  Avoid touching OAM
+		 * at all when OBJ rendering is disabled, and retain the first ten OAM hits. */
+		if (lcdc & 2) {
+			for (v = 0; v < visible_count && sprite_count < 10; v++) {
+				int sy;
+				i = visible[v];
+				sy = (int)gb->oam[i * 4] - 16;
+				if (y >= sy && y < sy + height) {
+					sprite_indices[sprite_count++] = i;
+					if (gb->oam[i * 4 + 3] & 0x80) bg_priority = 1;
+				}
+			}
+		}
+
 		if (lcdc & 1) {
 			int scx = gb->io[0x43];
 			int scy = (y + gb->io[0x42]) & 255;
 			int map = (lcdc & 8) ? 0x1C00 : 0x1800;
 			int base = (lcdc & 0x10) ? 0x0800 : 0x0000;
 			int window_x = (int)gb->io[0x4B] - 7;
-			if ((lcdc & 0x20) && y >= gb->io[0x4A] && window_x < GB_SCREEN_W) {
-				int split = window_x;
-				if (split < 0) split = 0;
+			int window = (lcdc & 0x20) && y >= gb->io[0x4A] && window_x < GB_SCREEN_W;
+			if (!bg_priority) {
+				/* Fast path: the BG comes straight from the cache.  No sprite on this
+				 * line looks at BG colour indices, so they need not be produced. */
+				const uint16_t *row = &gb->bg_cache[scy * 256];
+				if (window) {
+					int split = window_x < 0 ? 0 : window_x;
+					copy_bg_line(pixels, row, scx, split);
+					render_bg_span(gb, pixels, bg_colors, split, GB_SCREEN_W, split - window_x,
+						y - gb->io[0x4A], (lcdc & 0x40) ? 0x1C00 : 0x1800, base, bg_palette);
+				} else {
+					copy_bg_line(pixels, row, scx, GB_SCREEN_W);
+				}
+			} else if (window) {
+				int split = window_x < 0 ? 0 : window_x;
 				render_bg_span(gb, pixels, bg_colors, 0, split, scx, scy, map, base, bg_palette);
 				render_bg_span(gb, pixels, bg_colors, split, GB_SCREEN_W, split - window_x,
 					y - gb->io[0x4A], (lcdc & 0x40) ? 0x1C00 : 0x1800, base, bg_palette);
@@ -631,54 +745,44 @@ static void render_frame(GbEmu *gb) {
 			}
 		}
 
-		/* Sprite selection is a scanline operation on the DMG.  Avoid touching OAM
-		 * at all when OBJ rendering is disabled, and retain the first ten OAM hits. */
-		if (lcdc & 2) {
-			int sprite_indices[10], sprite_count = 0;
-			int height = (lcdc & 4) ? 16 : 8;
-			for (i = 0; i < 40 && sprite_count < 10; i++) {
-				int sy = (int)gb->oam[i * 4] - 16;
-				if (y >= sy && y < sy + height) sprite_indices[sprite_count++] = i;
-			}
-			if (sprite_count) {
-				memset(sprite_covered, 0, sizeof(sprite_covered));
-				/* DMG OBJ priority is smaller X first, then lower OAM index. Selection
-				 * remains OAM-ordered above; this insertion sort only orders its ten hits. */
-				for (i = 1; i < sprite_count; i++) {
-					int n = sprite_indices[i];
-					int j = i;
-					while (j > 0 && gb->oam[n * 4 + 1] < gb->oam[sprite_indices[j - 1] * 4 + 1]) {
-						sprite_indices[j] = sprite_indices[j - 1];
-						j--;
-					}
-					sprite_indices[j] = n;
+		if (sprite_count) {
+			for (i = 0; i < GB_SCREEN_W / 4; i++) covered_words[i] = 0;
+			/* DMG OBJ priority is smaller X first, then lower OAM index. Selection
+			 * remains OAM-ordered above; this insertion sort only orders its ten hits. */
+			for (i = 1; i < sprite_count; i++) {
+				int n = sprite_indices[i];
+				int j = i;
+				while (j > 0 && gb->oam[n * 4 + 1] < gb->oam[sprite_indices[j - 1] * 4 + 1]) {
+					sprite_indices[j] = sprite_indices[j - 1];
+					j--;
 				}
-				for (i = 0; i < sprite_count; i++) {
-					int n = sprite_indices[i], off = n * 4;
-					int sx = (int)gb->oam[off + 1] - 8;
-					int sy = (int)gb->oam[off] - 16;
-					int tile = gb->oam[off + 2];
-					int dy = y - sy;
-					uint8_t flags = gb->oam[off + 3];
-					uint8_t lo, hi;
-					if (lcdc & 4) tile &= 0xFE;
-					if (flags & 0x40) dy = height - 1 - dy;
-					if (dy >= 8) { tile++; dy -= 8; }
-					lo = gb->vram[tile * 16 + dy * 2];
-					hi = gb->vram[tile * 16 + dy * 2 + 1];
-					for (x = 0; x < 8; x++) {
-						int screen_x = sx + x;
-						int bit = (flags & 0x20) ? x : 7 - x;
-						uint8_t color;
-						if (screen_x < 0 || screen_x >= GB_SCREEN_W || sprite_covered[screen_x]) continue;
-						color = (uint8_t)(((hi >> bit) & 1) << 1 | ((lo >> bit) & 1));
-						if (!color) continue;
-						/* An OBJ behind a nonzero BG pixel still claims OBJ priority, so a
-						 * lower-priority OBJ cannot show through it. */
-						sprite_covered[screen_x] = 1;
-						if (!(flags & 0x80) || !bg_colors[screen_x])
-							pixels[screen_x] = (flags & 0x10) ? obj1_palette[color] : obj0_palette[color];
-					}
+				sprite_indices[j] = n;
+			}
+			for (i = 0; i < sprite_count; i++) {
+				int n = sprite_indices[i], off = n * 4;
+				int sx = (int)gb->oam[off + 1] - 8;
+				int sy = (int)gb->oam[off] - 16;
+				int tile = gb->oam[off + 2];
+				int dy = y - sy;
+				uint8_t flags = gb->oam[off + 3];
+				uint8_t lo, hi;
+				if (lcdc & 4) tile &= 0xFE;
+				if (flags & 0x40) dy = height - 1 - dy;
+				if (dy >= 8) { tile++; dy -= 8; }
+				lo = gb->vram[tile * 16 + dy * 2];
+				hi = gb->vram[tile * 16 + dy * 2 + 1];
+				for (x = 0; x < 8; x++) {
+					int screen_x = sx + x;
+					int bit = (flags & 0x20) ? x : 7 - x;
+					uint8_t color;
+					if (screen_x < 0 || screen_x >= GB_SCREEN_W || sprite_covered[screen_x]) continue;
+					color = (uint8_t)(((hi >> bit) & 1) << 1 | ((lo >> bit) & 1));
+					if (!color) continue;
+					/* An OBJ behind a nonzero BG pixel still claims OBJ priority, so a
+					 * lower-priority OBJ cannot show through it. */
+					sprite_covered[screen_x] = 1;
+					if (!(flags & 0x80) || !bg_colors[screen_x])
+						pixels[screen_x] = (flags & 0x10) ? obj1_palette[color] : obj0_palette[color];
 				}
 			}
 		}
@@ -789,7 +893,7 @@ static void tick(GbEmu *gb, int cycles) {
 		gb->ppu_counter = (uint16_t)(gb->ppu_counter - 456);
 		if (++gb->io[0x44] == 144) {
 			gb->io[0x0F] |= 1;
-			if (gb->video_dirty && !gb->skip_render) render(gb);
+			if (gb->video_dirty) render(gb);
 			/* Frame pacing is owned by gb_emu_run_frame's fixed cycle budget. */
 		} else if (gb->io[0x44] > 153) {
 			gb->io[0x44] = 0;
@@ -806,6 +910,18 @@ static void tick(GbEmu *gb, int cycles) {
 static int halted_idle_cycles(const GbEmu *gb, int remaining) {
 	int cycles = cycles_until_timer_overflow(gb);
 	int ppu_cycles = cycles_until_ppu_transition(gb);
+	/* With no STAT interrupt source enabled the PPU can only wake the CPU at the
+	 * VBlank edge, and the intermediate mode changes are unobservable (update_stat
+	 * never raises IF bit 1).  Jump straight to VBlank instead of stopping at every
+	 * line's 80/252/456 mode boundary.  A timer overflow only needs to stop the
+	 * jump if the timer interrupt is enabled; otherwise tick_timer applies it in bulk.
+	 * Chunks stay under 64K cycles because ppu_counter is 16 bits wide. */
+	if ((gb->io[0x40] & 0x80) && !(gb->io[0x41] & 0x78)) {
+		int ly = gb->io[0x44];
+		ppu_cycles = (ly < 144 ? 144 - ly : 154 - ly + 144) * 456 - (int)gb->ppu_counter;
+		if (ppu_cycles > 30000) ppu_cycles = 30000;
+		if (!(gb->io[0x7F] & 4)) cycles = 0x7FFFFFFF;
+	}
 	if (ppu_cycles < cycles) cycles = ppu_cycles;
 	if (remaining < cycles) cycles = remaining;
 	return cycles > 0 ? cycles : 4;
@@ -826,6 +942,11 @@ static void flush_time(GbEmu *gb) {
 	gb->next_event = (gb->ppu_dirty || p < t) ? (gb->ppu_dirty ? 0 : p) : t;
 }
 
+void gb_emu_invalidate_video(GbEmu *gb) {
+	gb->video_dirty = 1;
+	gb->bg_all_dirty = 1;
+}
+
 int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
 	if (!gb || !rom || rom_size < 0x150) return -1;
 	memset(gb, 0, sizeof(*gb));
@@ -841,6 +962,7 @@ int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
 	gb->io[0x25] = 0xF3; gb->io[0x26] = 0xF1;
 	remap_all(gb);
 	gb->ppu_dirty = 1; /* first tick must recompute STAT from the power-on value */
+	gb->bg_all_dirty = 1;
 	gb->next_event = 0;
 	gb->io[0x40] = 0x91; gb->io[0x41] = 0x85; gb->io[0x44] = 0; gb->io[0x47] = 0xFC;
 	gb->io[0x48] = 0xFF; gb->io[0x49] = 0xFF; gb->io[0x4A] = 0; gb->io[0x4B] = 0;
@@ -873,7 +995,7 @@ const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
 			cycles = halted_idle_cycles(gb, 70224 - elapsed);
 			idle += (uint32_t)cycles;
 		} else {
-			cycles = step(gb);
+			cycles = step(gb, pending);
 			steps++;
 		}
 		gb->acc_cycles += cycles;

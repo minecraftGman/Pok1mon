@@ -94,7 +94,13 @@ typedef struct {
 	int32_t next_event;  /* cycles until the next timer overflow / PPU transition */
 	uint8_t ppu_dirty;    /* STAT/LY/LYC/LCDC changed: re-evaluate the STAT line next tick. */
 	uint8_t video_dirty;  /* VRAM/OAM/LCD registers changed since the last render. */
-	uint8_t skip_render;  /* frontend is catching up: leave video_dirty set, draw only the last frame */
+	/* Background-layer cache: the whole 256x256 BG image with the palette applied,
+	 * kept up to date per 8x8 cell, so scrolling only has to copy rows out of it. */
+	uint16_t bg_cache[256 * 256] __attribute__((aligned(4)));
+	uint8_t bg_cell_dirty[1024];
+	uint8_t bg_tile_dirty[384];  /* tile-data entries written since the last refresh */
+	uint8_t bg_any_tile_dirty, bg_all_dirty;
+	uint8_t bg_cached_map, bg_cached_base, bg_cached_bgp; /* what bg_cache currently holds */
 	uint8_t frame_changed;/* pixels[] was re-rendered; the frontend clears it after upload. */
 	/* Profiling for the on-screen HUD: work done by the last gb_emu_run_frame(). */
 	uint32_t frame_steps;      /* CPU instructions interpreted */
@@ -110,6 +116,9 @@ int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size);
  * BGR555 framebuffer.  The fixed cycle budget deliberately advances startup
  * code even while the Game Boy LCD is disabled, because that hardware state
  * produces no VBlank interrupt. */
+/* Host/test code that edits vram, oam or io[] directly (bypassing the CPU's write
+ * path) must call this so the renderer and its caches notice. */
+void gb_emu_invalidate_video(GbEmu *gb);
 const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons);
 
 #endif
