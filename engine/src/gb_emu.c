@@ -56,8 +56,15 @@ static inline uint8_t read8(GbEmu *gb, uint16_t a) {
 }
 static inline void write8(GbEmu *gb, uint16_t a, uint8_t v) {
 	uint8_t *p = gb->wpage[a >> 8];
-	if (p) p[a & 0xFF] = v;
-	else write8_slow(gb, a, v);
+	if (p) {
+		p += a & 0xFF;
+		if (*p != v) {
+			*p = v;
+			gb->mem_changes++;
+		}
+	} else {
+		write8_slow(gb, a, v);
+	}
 }
 
 static void remap_rom(GbEmu *gb) {
@@ -116,7 +123,10 @@ static uint8_t read8_slow(GbEmu *gb, uint16_t a) {
 			return a < 0xFFFF ? gb->hram[a - 0xFF80] : gb->io[0x7F];
 		r = (uint8_t)(a - 0xFF00);
 		if (r == 0x00) return joyp(gb);
-		if (time_read_reg[r]) flush_time(gb);
+		if (time_read_reg[r]) {
+			gb->time_reads++;
+			flush_time(gb);
+		}
 		if (r == 0x04) return (uint8_t)(gb->div_counter >> 8);
 		if (r == 0x41) return (uint8_t)(gb->io[r] | 0x80);
 		return gb->io[r];
@@ -157,9 +167,14 @@ static uint8_t read8_slow(GbEmu *gb, uint16_t a) {
 
 static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
 	if (a >= 0xFF80 && a < 0xFFFF) {
-		gb->hram[a - 0xFF80] = v;
+		if (gb->hram[a - 0xFF80] != v) {
+			gb->hram[a - 0xFF80] = v;
+			gb->mem_changes++;
+		}
 		return;
 	}
+	if (a < 0x8000)
+		gb->mem_changes++; /* MBC register write: always treated as a state change */
 	if (a >= 0xFF00 && a < 0xFF80)
 		goto io_write;
 	if (a < 0x2000) {
@@ -187,6 +202,7 @@ static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
 			unsigned off = a - 0x8000u;
 			gb->vram[off] = v;
 			gb->video_dirty = 1;
+			gb->mem_changes++;
 			if (off < 0x1800) { /* tile data */
 				gb->bg_tile_dirty[off >> 4] = 1;
 				gb->bg_any_tile_dirty = 1;
@@ -197,8 +213,10 @@ static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
 		return;
 	}
 	if (a < 0xC000) {
-		if (gb->ram_enabled && gb->ram_bank < 4)
+		if (gb->ram_enabled && gb->ram_bank < 4) {
 			gb->eram[(size_t)gb->ram_bank * 0x2000u + (a - 0xA000u)] = v;
+			gb->mem_changes++;
+		}
 		return;
 	}
 	if (a < 0xE000) {
@@ -213,6 +231,7 @@ static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
 		if (gb->oam[a - 0xFE00] != v) {
 			gb->oam[a - 0xFE00] = v;
 			gb->video_dirty = 1;
+			gb->mem_changes++;
 		}
 		return;
 	}
@@ -221,7 +240,11 @@ static void write8_slow(GbEmu *gb, uint16_t a, uint8_t v) {
 io_write:
 	if (a < 0xFF80) {
 		uint8_t r = (uint8_t)(a - 0xFF00);
+		if (r != 0x00)
+			gb->mem_changes++; /* conservative: any I/O write counts as a state change, except
+			                    * the joypad select lines, which loop_check compares as state */
 		if (time_write_reg[r]) {
+			gb->time_reads++;
 			flush_time(gb);
 			if (time_write_reg[r] == 2) gb->next_event = 0; /* re-evaluate after this instruction */
 		}
@@ -261,9 +284,11 @@ io_write:
 	}
 	if (a < 0xFFFF) {
 		gb->hram[a - 0xFF80] = v;
+		gb->mem_changes++;
 		return;
 	}
 	gb->io[0x7F] = v;
+	gb->mem_changes++;
 }
 
 static uint8_t fetch8(GbEmu *gb) { return read8(gb, gb->pc++); }
@@ -379,6 +404,31 @@ static int cb_step(GbEmu *gb) {
 	set_r(gb, r, v); return r == 6 ? 16 : 8;
 }
 
+/* Called whenever a backward JR/JP is taken (so gb->pc is the loop head).  If this
+ * is a repeat visit to that loop head and, since the previous visit, the registers
+ * are identical, no byte of machine state was modified, no time-dependent register
+ * was read, and no interrupt or HALT occurred, then one iteration is a pure function
+ * of unchanging state: it repeats identically until a hardware event (VBlank, timer
+ * overflow, STAT) changes something.  idle_period tells run_frame how many cycles one
+ * iteration takes so whole iterations can be skipped. */
+static inline void loop_check(GbEmu *gb) {
+	struct GbLoopCp *cp = &gb->loop_cp[(gb->pc ^ (gb->pc >> 2)) & 3];
+	uint8_t ime = (uint8_t)(gb->ime | (gb->ime_delay << 1));
+	if (cp->valid && cp->pc == gb->pc && cp->changes == gb->mem_changes &&
+	    cp->af == gb->af && cp->bc == gb->bc && cp->de == gb->de && cp->hl == gb->hl &&
+	    cp->sp == gb->sp && cp->ime == ime && cp->iflag == gb->io[0x0F] && cp->joyp == gb->io[0x00] && cp->treads == gb->time_reads &&
+	    cp->ints == gb->int_count && cp->halts == gb->halt_count) {
+		gb->idle_period = (int32_t)(gb->cyc_step - cp->cyc);
+		gb->idle_if = gb->io[0x0F];
+	} else {
+		cp->valid = 1; cp->pc = gb->pc; cp->af = gb->af; cp->bc = gb->bc;
+		cp->de = gb->de; cp->hl = gb->hl; cp->sp = gb->sp; cp->ime = ime; cp->iflag = gb->io[0x0F]; cp->joyp = gb->io[0x00];
+		cp->changes = gb->mem_changes; cp->treads = gb->time_reads;
+		cp->ints = gb->int_count; cp->halts = gb->halt_count;
+	}
+	cp->cyc = gb->cyc_step;
+}
+
 static int step(GbEmu *gb, uint8_t pending) {
 	uint8_t op, v;
 	uint16_t nn, op_pc;
@@ -393,6 +443,7 @@ static int step(GbEmu *gb, uint8_t pending) {
 			int n;
 			for (n = 0; n < 5; n++) if (pending & (1u << n)) break;
 			gb->ime = 0; gb->io[0x0F] &= (uint8_t)~(1u << n);
+			gb->int_count++;
 			push16(gb, gb->pc); gb->pc = (uint16_t)(0x40 + n * 8);
 			return 20;
 		}
@@ -465,32 +516,33 @@ static int step(GbEmu *gb, uint8_t pending) {
 		 * separate so operand evaluation order cannot select the old PC. */
 		v = fetch8(gb);
 		gb->pc = (uint16_t)(gb->pc + (int8_t)v);
+		if ((int8_t)v < 0) loop_check(gb);
 		cycles = 12;
 		break;
 	case 0x1F: v=REG_A(gb); { uint8_t c=(uint8_t)((REG_F(gb)&FC)!=0); SET_A(gb,(uint8_t)((v>>1)|(c<<7))); SET_F(gb,(v&1)?FC:0); } break;
-	case 0x20: v=fetch8(gb); if (cond(gb,0)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
+	case 0x20: v=fetch8(gb); if (cond(gb,0)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);if((int8_t)v<0)loop_check(gb);cycles=12;} else cycles=8; break;
 	case 0x22: write8(gb,gb->hl++,REG_A(gb)); cycles=8; break;
 	case 0x27: { uint8_t a=REG_A(gb), f=REG_F(gb), adj=0, c=f&FC; if (!(f&FN)) { if ((f&FH)||(a&15)>9) adj|=6; if (c||a>0x99) {adj|=0x60;c=FC;} a=(uint8_t)(a+adj); } else { if(f&FH)adj|=6; if(c)adj|=0x60; a=(uint8_t)(a-adj); } f=(uint8_t)((f&FN)|c); if(!a)f|=FZ; SET_A(gb,a);SET_F(gb,f); } break;
-	case 0x28: v=fetch8(gb); if (cond(gb,1)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
+	case 0x28: v=fetch8(gb); if (cond(gb,1)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);if((int8_t)v<0)loop_check(gb);cycles=12;} else cycles=8; break;
 	case 0x2A: SET_A(gb,read8(gb,gb->hl++)); cycles=8; break;
 	case 0x2F: SET_A(gb,(uint8_t)~REG_A(gb)); SET_F(gb,(uint8_t)(REG_F(gb)|FN|FH)); break;
-	case 0x30: v=fetch8(gb); if (cond(gb,2)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
+	case 0x30: v=fetch8(gb); if (cond(gb,2)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);if((int8_t)v<0)loop_check(gb);cycles=12;} else cycles=8; break;
 	case 0x32: write8(gb,gb->hl--,REG_A(gb)); cycles=8; break;
 	case 0x37: SET_F(gb,(uint8_t)((REG_F(gb)&FZ)|FC)); break;
-	case 0x38: v=fetch8(gb); if (cond(gb,3)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);cycles=12;} else cycles=8; break;
+	case 0x38: v=fetch8(gb); if (cond(gb,3)) {gb->pc=(uint16_t)(gb->pc+(int8_t)v);if((int8_t)v<0)loop_check(gb);cycles=12;} else cycles=8; break;
 	case 0x3A: SET_A(gb,read8(gb,gb->hl--)); cycles=8; break;
 	case 0x3F: SET_F(gb,(uint8_t)((REG_F(gb)&FZ)|((REG_F(gb)&FC)?0:FC))); break;
 	case 0xC0: if(cond(gb,0)){gb->pc=pop16(gb);cycles=20;} else cycles=8; break;
 	case 0xC1: gb->bc=pop16(gb); cycles=12; break;
-	case 0xC2: nn=fetch16(gb); if(cond(gb,0)){gb->pc=nn;cycles=16;} else cycles=12; break;
-	case 0xC3: gb->pc=fetch16(gb); cycles=16; break;
+	case 0xC2: nn=fetch16(gb); if(cond(gb,0)){gb->pc=nn;if(nn<=op_pc)loop_check(gb);cycles=16;} else cycles=12; break;
+	case 0xC3: gb->pc=fetch16(gb); if (gb->pc <= op_pc) loop_check(gb); cycles=16; break;
 	case 0xC4: nn=fetch16(gb); if(cond(gb,0)){push16(gb,gb->pc);gb->pc=nn;cycles=24;} else cycles=12; break;
 	case 0xC5: push16(gb,gb->bc); cycles=16; break;
 	case 0xC6: add_a(gb,fetch8(gb),0); cycles=8; break;
 	case 0xC7: push16(gb,gb->pc);gb->pc=0x00;cycles=16;break;
 	case 0xC8: if(cond(gb,1)){gb->pc=pop16(gb);cycles=20;} else cycles=8; break;
 	case 0xC9: gb->pc=pop16(gb);cycles=16;break;
-	case 0xCA: nn=fetch16(gb);if(cond(gb,1)){gb->pc=nn;cycles=16;}else cycles=12;break;
+	case 0xCA: nn=fetch16(gb);if(cond(gb,1)){gb->pc=nn;if(nn<=op_pc)loop_check(gb);cycles=16;}else cycles=12;break;
 	case 0xCB: return cb_step(gb);
 	case 0xCC: nn=fetch16(gb);if(cond(gb,1)){push16(gb,gb->pc);gb->pc=nn;cycles=24;}else cycles=12;break;
 	case 0xCD: nn=fetch16(gb);push16(gb,gb->pc);gb->pc=nn;cycles=24;break;
@@ -498,14 +550,14 @@ static int step(GbEmu *gb, uint8_t pending) {
 	case 0xCF: push16(gb,gb->pc);gb->pc=0x08;cycles=16;break;
 	case 0xD0: if(cond(gb,2)){gb->pc=pop16(gb);cycles=20;}else cycles=8;break;
 	case 0xD1: gb->de=pop16(gb);cycles=12;break;
-	case 0xD2: nn=fetch16(gb);if(cond(gb,2)){gb->pc=nn;cycles=16;}else cycles=12;break;
+	case 0xD2: nn=fetch16(gb);if(cond(gb,2)){gb->pc=nn;if(nn<=op_pc)loop_check(gb);cycles=16;}else cycles=12;break;
 	case 0xD4: nn=fetch16(gb);if(cond(gb,2)){push16(gb,gb->pc);gb->pc=nn;cycles=24;}else cycles=12;break;
 	case 0xD5: push16(gb,gb->de);cycles=16;break;
 	case 0xD6: sub_a(gb,fetch8(gb),0,1);cycles=8;break;
 	case 0xD7: push16(gb,gb->pc);gb->pc=0x10;cycles=16;break;
 	case 0xD8: if(cond(gb,3)){gb->pc=pop16(gb);cycles=20;}else cycles=8;break;
 	case 0xD9: gb->pc=pop16(gb);gb->ime=1;gb->ime_delay=0;cycles=16;break;
-	case 0xDA: nn=fetch16(gb);if(cond(gb,3)){gb->pc=nn;cycles=16;}else cycles=12;break;
+	case 0xDA: nn=fetch16(gb);if(cond(gb,3)){gb->pc=nn;if(nn<=op_pc)loop_check(gb);cycles=16;}else cycles=12;break;
 	case 0xDC: nn=fetch16(gb);if(cond(gb,3)){push16(gb,gb->pc);gb->pc=nn;cycles=24;}else cycles=12;break;
 	case 0xDE: sub_a(gb,fetch8(gb),(uint8_t)((REG_F(gb)&FC)!=0),1);cycles=8;break;
 	case 0xDF: push16(gb,gb->pc);gb->pc=0x18;cycles=16;break;
@@ -947,6 +999,48 @@ void gb_emu_invalidate_video(GbEmu *gb) {
 	gb->bg_all_dirty = 1;
 }
 
+/* Cycles until anything the CPU could observe in the PPU/timer changes: the next
+ * VBlank edge or timer overflow (or, if STAT interrupts are enabled, the next mode
+ * boundary).  Used to bound idle-loop skipping so every event still lands in the
+ * same iteration as it would have without skipping. */
+static int idle_horizon(const GbEmu *gb, int remaining) {
+	int e = remaining, t = cycles_until_timer_overflow(gb), p;
+	if (t < e) e = t;
+	if (gb->io[0x40] & 0x80) {
+		if (gb->io[0x41] & 0x78) {
+			p = cycles_until_ppu_transition(gb);
+		} else {
+			int ly = gb->io[0x44];
+			p = (ly < 144 ? 144 - ly : 154 - ly + 144) * 456 - (int)gb->ppu_counter;
+			if (p > 30000) p = 30000;
+		}
+		if (p < e) e = p;
+	}
+	return e;
+}
+
+/* If loop_check proved the current loop repeatable, return how many cycles of whole
+ * iterations can be skipped (0 if none).  The caller has already accounted for the
+ * instruction that closed the loop, so we are at the loop head. */
+static int idle_skip(GbEmu *gb, int remaining) {
+	int d = gb->idle_period, e, k, i;
+	uint8_t pending = (uint8_t)(gb->io[0x0F] & gb->io[0x7F] & 0x1F);
+	gb->idle_period = 0;
+	if (d <= 0 || pending || gb->ime_delay || gb->halted) return 0;
+	/* A hardware event can land exactly on the loop-closing instruction, after
+	 * loop_check compared state.  If IF has moved since, the next iteration is not
+	 * the same as the last one. */
+	if (gb->io[0x0F] != gb->idle_if) return 0;
+	flush_time(gb); /* bring timer/PPU current so the horizon is exact */
+	if (gb->io[0x0F] != gb->idle_if) return 0;
+	e = idle_horizon(gb, remaining);
+	if (e <= d) return 0;
+	k = (e - 1) / d; /* leave the final iteration, containing the event, to execute for real */
+	if (k < 1) return 0;
+	for (i = 0; i < 4; i++) gb->loop_cp[i].valid = 0;
+	return k * d;
+}
+
 int gb_emu_init(GbEmu *gb, const uint8_t *rom, size_t rom_size) {
 	if (!gb || !rom || rom_size < 0x150) return -1;
 	memset(gb, 0, sizeof(*gb));
@@ -975,8 +1069,10 @@ const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
 		gb->io[0x0F] |= 0x10;
 		gb->previous_buttons = buttons;
 	}
-	int elapsed = 0;
+	int elapsed = 0, cp;
 	uint32_t steps = 0, idle = 0;
+	for (cp = 0; cp < 4; cp++) gb->loop_cp[cp].valid = 0;
+	gb->idle_period = 0;
 
 	gb->buttons = buttons;
 	/* A Game Boy frame is 154 scanlines of 456 CPU cycles.  Waiting only for
@@ -990,18 +1086,32 @@ const uint16_t *gb_emu_run_frame(GbEmu *gb, uint8_t buttons) {
 		/* EI becomes effective only after the following instruction boundary.
 		 * Let step consume that boundary before batching a HALT, and let step
 		 * handle every enabled request so its wake/service ordering is unchanged. */
+		gb->cyc_step = gb->cyc_total;
 		if (gb->halted && !gb->ime_delay && !pending) {
 			if (gb->acc_cycles) flush_time(gb);
 			cycles = halted_idle_cycles(gb, 70224 - elapsed);
 			idle += (uint32_t)cycles;
+			gb->halt_count++;
 		} else {
 			cycles = step(gb, pending);
 			steps++;
 		}
 		gb->acc_cycles += cycles;
+		gb->cyc_total += (uint32_t)cycles;
 		if (gb->acc_cycles >= gb->next_event)
 			flush_time(gb);
 		elapsed += cycles;
+		if (gb->idle_period) {
+			int skipped = idle_skip(gb, 70224 - elapsed);
+			if (skipped) {
+				gb->acc_cycles += skipped;
+				gb->cyc_total += (uint32_t)skipped;
+				elapsed += skipped;
+				idle += (uint32_t)skipped;
+				if (gb->acc_cycles >= gb->next_event)
+					flush_time(gb);
+			}
+		}
 		if (gb->fault)
 			break;
 	}

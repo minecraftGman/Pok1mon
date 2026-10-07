@@ -39,7 +39,7 @@ Press **L1 + R1** together while the game is running to toggle a one-line HUD:
 
 - `VB` – display refreshes the previous frame took (2 = locked 30 FPS, 3 = 20, 4 = 15).
 - `ST` – Game Boy instructions interpreted that frame.
-- `ID` – percentage of the frame the Game Boy CPU spent in HALT (idle).
+- `ID` – percentage of the frame the Game Boy CPU was idle: in HALT, or spinning in a polling loop that the core proved repeats identically and skipped.
 - `RD` – 1 if the picture was re-rendered and uploaded, 0 if the previous frame was reused.
 
 Frames are presented on a fixed 30 Hz grid; a frame that takes longer than two refreshes drops to the next grid step.

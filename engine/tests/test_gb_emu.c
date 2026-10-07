@@ -439,6 +439,29 @@ static void rerenders_only_when_video_state_changes(void) {
 	assert(gb.video_dirty == 0);
 }
 
+/* A loop polling a flag that only the VBlank handler sets is provably idle: the
+ * core must skip whole iterations (few instructions executed, most of the frame
+ * accounted as idle) yet still wake on time and see the flag. */
+static void idle_polling_loop_is_skipped_but_exact(void) {
+	uint8_t rom[0x8000];
+	GbEmu gb;
+	memset(rom, 0, sizeof(rom));
+	/* VBlank handler: LD A,1; LDH ($80),A; RETI */
+	rom[0x40] = 0x3E; rom[0x41] = 0x01; rom[0x42] = 0xE0; rom[0x43] = 0x80; rom[0x44] = 0xD9;
+	rom[0x100] = 0x3E; rom[0x101] = 0x01; rom[0x102] = 0xE0; rom[0x103] = 0xFF; /* IE = VBlank */
+	rom[0x104] = 0xFB;                                                           /* EI */
+	rom[0x105] = 0xF0; rom[0x106] = 0x80;                                         /* loop: LDH A,($80) */
+	rom[0x107] = 0xA7;                                                           /* AND A */
+	rom[0x108] = 0x28; rom[0x109] = 0xFB;                                         /* JR Z,loop */
+	rom[0x10A] = 0x18; rom[0x10B] = 0xFE;                                         /* JR $ */
+	assert(gb_emu_init(&gb, rom, sizeof(rom)) == 0);
+	gb_emu_run_frame(&gb, 0);
+	assert(gb.hram[0] == 1);                    /* the flag was seen: it woke on the VBlank */
+	assert(gb.frame_steps < 400);               /* iterations were skipped, not executed */
+	assert(gb.frame_idle_cycles > 60000);       /* ...and accounted as idle time */
+	assert(gb.io[0x44] == 0 && gb.ppu_counter < 456); /* PPU position stays consistent */
+}
+
 int main(void) {
 	run_basic_program();
 	switches_mbc3_rom_banks();
@@ -457,5 +480,6 @@ int main(void) {
 	renders_scrolled_background_and_window();
 	renders_dmg_sprite_priority_and_disable();
 	rerenders_only_when_video_state_changes();
+	idle_polling_loop_is_skipped_but_exact();
 	return 0;
 }

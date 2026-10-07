@@ -92,6 +92,21 @@ typedef struct {
 	 * (flush_time) when an event is due or a time-dependent register is accessed. */
 	int32_t acc_cycles;  /* executed but not yet applied to timer/PPU */
 	int32_t next_event;  /* cycles until the next timer overflow / PPU transition */
+	/* Idle-loop detector (see loop_check): counters that must not move across one
+	 * loop iteration for it to be provably repeatable. */
+	uint32_t mem_changes;  /* bytes of RAM/VRAM/OAM/IO/MBC state actually modified */
+	uint32_t time_reads;   /* accesses to DIV/TIMA/TAC/STAT/LY/LCDC... (time-dependent) */
+	uint32_t int_count;    /* interrupts serviced */
+	uint32_t halt_count;   /* HALT idle batches */
+	uint32_t cyc_total;    /* CPU cycles executed so far */
+	uint32_t cyc_step;     /* cyc_total at the start of the current instruction */
+	int32_t idle_period;   /* set by loop_check: cycles in one provably repeatable iteration */
+	uint8_t idle_if;       /* IF as seen by loop_check, to detect an event landing on the loop boundary */
+	struct GbLoopCp {
+		uint16_t pc, af, bc, de, hl, sp;
+		uint8_t valid, ime, iflag, joyp;
+		uint32_t changes, treads, ints, halts, cyc;
+	} loop_cp[4];
 	uint8_t ppu_dirty;    /* STAT/LY/LYC/LCDC changed: re-evaluate the STAT line next tick. */
 	uint8_t video_dirty;  /* VRAM/OAM/LCD registers changed since the last render. */
 	/* Background-layer cache: the whole 256x256 BG image with the palette applied,
