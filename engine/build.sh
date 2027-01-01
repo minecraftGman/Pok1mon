@@ -7,9 +7,7 @@ export PSN00BSDK_LIBS="$PSN00BSDK/lib/libpsn00b"
 export PATH="$PSN00BSDK/bin:$PATH"
 cd "$(dirname "$0")"
 
-# Host-side tests for code that is independent of PS1 SDK APIs.
-cc -Wall -Wextra -Werror -Isrc src/gb_header.c tests/test_gb_header.c -o /tmp/test_gb_header && /tmp/test_gb_header
-cc -Wall -Wextra -Werror -Isrc src/gb_emu.c tests/test_gb_emu.c -o /tmp/test_gb_emu && /tmp/test_gb_emu
+bash tests/run.sh
 
 # The resulting PS-X EXE is then embedded by Cargo into the desktop builder.
 

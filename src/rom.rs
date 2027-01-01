@@ -27,6 +27,16 @@ impl Version {
             Version::Blue => "POKEMON_BLUE",
         }
     }
+    /// Name of the engine on the disc. It has to look like a Sony serial number: some
+    /// emulators (Mednafen, Beetle PSX) take the region from it and refuse to boot a disc
+    /// without one, and others use it to give each game its own memory card. No released
+    /// game has these numbers. The engine's save files use them too (save_card.c).
+    pub fn boot_file(self) -> &'static str {
+        match self {
+            Version::Red => "SLUS_999.01",
+            Version::Blue => "SLUS_999.02",
+        }
+    }
 }
 
 pub struct Check {

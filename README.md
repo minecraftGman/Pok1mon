@@ -1,34 +1,60 @@
 # pkmn-ps1-builder
 
-Native Rust/egui tool. The user supplies **only** a Pokémon Red or Blue (UE) ROM; the PS1 engine
-(`engine/`, C + PSn00bSDK) is compiled by CI and embedded in the builder binary. The tool verifies
-the ROM (size, header checksum, SHA-1) and writes a PlayStation **BIN/CUE** containing the engine
-(`ENGINE.EXE`), `SYSTEM.CNF`, and the ROM as `GAME.GB`.
-Red in -> `pokemon_red_ps1.bin/.cue`, Blue in -> `pokemon_blue_ps1.bin/.cue`. The PS1 engine runs the supplied ROM after validation: use the D-pad, Cross/Square for A, Circle/Triangle for B, and the normal Select/Start controls. The current runtime has gameplay video and input; audio, link cable, RTC, and persistent saves are still future work.
+Turns your own Pokémon Red or Blue ROM into a PlayStation disc image that plays it.
 
-    ./engine/build.sh          # once: compile the PS1 engine (see engine/README.md)
-    cargo run --release        # GUI; bundles engine/build/engine.exe
+The builder is a Rust/egui desktop program. It checks the ROM (size, header checksum, SHA-1) and
+writes a **BIN/CUE** with one program on it: the PS1 engine in `engine/`, a Game Boy emulator written
+in C for the PS1, with the ROM packed inside. The console loads it behind its own logo, so there is no
+loading screen. Nothing from Nintendo or Sony is included in this repository.
 
-Headless: `pkmn-ps1-builder --cli rom.gb out_dir/ [--engine-exe]`. The optional `--engine-exe`
-exports a companion PS-X executable next to the BIN/CUE; it is not a Windows application and still
-requires the disc image to provide `GAME.GB`. Exit codes: 0 ok, 2 unsupported ROM, 3 no bundled
-engine, 4 build failure. Passing a ROM path as the only argument preloads it in the GUI.
+What works: full-speed video, all four sound channels, saving to memory card, controller input.
+What does not: the link cable (trading and battling), because there is no second Game Boy.
 
-No external tools needed. `src/cdimage.rs` writes the disc itself: ISO9660 + CD-ROM XA,
-MODE2/2352 sectors with EDC/ECC, directory records with XA attributes, path tables, CUE sheet.
+## Playing
 
-## Licence area (optional)
-Unmodded consoles check a licence region in the first 12 sectors. That data is Sony's and is not
-included here. If you have a licence file (12 x 2336 = 28032 bytes) pick it under *Advanced*.
-Without it the image runs on emulators and modded consoles.
+| PlayStation | Game Boy |
+|---|---|
+| D-pad | D-pad |
+| Cross or Square | A |
+| Circle or Triangle | B |
+| Start, Select | Start, Select |
 
-## Layout of the image
+**Saving:** save from the game's own menu as usual, with a memory card in slot 1. "SAVING..." appears
+in the corner; wait for "SAVED" before switching off. The save takes 4 blocks and shows up in the
+console's card manager as "Pokemon Red" or "Pokemon Blue". If there is a problem with the card, a
+notice says so shortly after the start and the game carries on without saving. It never formats a card or overwrites
+another save.
+
+## Building
+
+You need [Rust](https://rustup.rs). `engine/build/engine.exe` (the PS1 program) has to exist first:
+either build it (see [engine/README.md](engine/README.md)) or take it from the `engine-exe` artifact
+of a CI run.
+
+    cargo run --release
+
+Without an engine the builder still compiles, with a warning, but cannot make discs.
+
+Headless: `pkmn-ps1-builder --cli rom.gb out_dir/ [--engine-exe]`. `--engine-exe` also writes the
+program by itself next to the BIN/CUE, for emulators that can run one without a disc. Exit codes: 0 ok,
+1 unreadable file, 2 unsupported ROM, 3 no bundled engine, 4 build failure, 64 wrong arguments.
+A ROM path as the only argument preloads it in the window.
+
+## Where the disc runs
+
+In emulators and on consoles that can boot copied discs. Unmodified consoles check a licence region
+in the first 12 sectors. That data is Sony's and is not included; if you have a licence file
+(12 x 2336 = 28032 bytes), choose it under *Advanced*.
+
+`src/cdimage.rs` writes the image itself: ISO9660 + CD-ROM XA, MODE2/2352 sectors with EDC/ECC.
+
 | Sectors | Contents |
 |---|---|
 | 0-15 | system area (licence if supplied) |
 | 16-17 | primary volume descriptor, terminator |
-| 18-19 | path tables (L, M) |
+| 18-19 | path tables |
 | 20 | root directory |
-| 21+ | ENGINE.EXE, GAME.GB, SYSTEM.CNF (name order), then 150 sectors of padding |
+| 21+ | SLUS_999.01 (engine and game; .02 for Blue), SYSTEM.CNF, 150 sectors of padding |
 
-No Nintendo data is shipped in this repo. The engine reads `GAME.GB` from the disc at runtime.
+The program is named like a serial number because some emulators, Mednafen and Beetle PSX among them,
+will not boot a disc without one. No released game has these numbers.

@@ -3,6 +3,7 @@
 mod build;
 mod cdimage;
 mod engine;
+mod pack;
 mod rom;
 
 use eframe::egui::{self, Color32, RichText};
@@ -29,6 +30,7 @@ struct App {
     log: Vec<String>,
     rx: Option<Receiver<Msg>>,
     status: Option<(bool, String)>, // (ok, text)
+    finished: Option<PathBuf>,      // the .cue of the last successful build
 }
 
 impl Default for App {
@@ -44,6 +46,7 @@ impl Default for App {
             log: Vec::new(),
             rx: None,
             status: None,
+            finished: None,
         }
     }
 }
@@ -55,6 +58,9 @@ impl App {
             Ok(data) => {
                 self.info = Some(rom::analyze(&data));
                 self.rom = data;
+                if self.out_dir.is_none() {
+                    self.out_dir = path.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from);
+                }
                 self.rom_path = Some(path);
             }
             Err(e) => {
@@ -92,6 +98,7 @@ impl App {
         self.rx = Some(rx);
         self.log.clear();
         self.status = None;
+        self.finished = None;
         let ctx = ctx.clone();
         thread::spawn(move || {
             let txl = tx.clone();
@@ -115,7 +122,11 @@ impl App {
                 Msg::Done(r) => {
                     finished = true;
                     self.status = Some(match r {
-                        Ok(p) => (true, format!("Disc image ready: {}", p.display())),
+                        Ok(p) => {
+                            let text = format!("Disc image ready: {}", p.display());
+                            self.finished = Some(p);
+                            (true, text)
+                        }
                         Err(e) => (false, e),
                     });
                 }
@@ -131,6 +142,19 @@ fn path_label(ui: &mut egui::Ui, p: &Option<PathBuf>, empty: &str) {
     match p {
         Some(p) => ui.label(p.display().to_string()),
         None => ui.label(RichText::new(empty).weak()),
+    };
+}
+
+fn show_in_folder(file: &std::path::Path) {
+    use std::process::Command;
+    let folder = file.parent().unwrap_or(file);
+    // Nothing useful can be done if this fails: the path is on screen anyway.
+    let _ = if cfg!(windows) {
+        Command::new("explorer").arg(folder).spawn()
+    } else if cfg!(target_os = "macos") {
+        Command::new("open").arg(folder).spawn()
+    } else {
+        Command::new("xdg-open").arg(folder).spawn()
     };
 }
 
@@ -186,8 +210,8 @@ impl eframe::App for App {
                 path_label(ui, &self.out_dir, "not set");
             });
 
-            ui.checkbox(&mut self.export_engine_exe, "Also export PS-X ENGINE.EXE");
-            ui.label(RichText::new("Writes pokemon_<color>_ps1_engine.exe beside the BIN/CUE. It is a PS1 executable and still needs the disc image for GAME.GB.").small().weak());
+            ui.checkbox(&mut self.export_engine_exe, "Also export the PS1 executable");
+            ui.label(RichText::new("Writes pokemon_<color>_ps1_engine.exe beside the BIN/CUE: the game as a single PS1 program, for emulators that can run one directly. Not a Windows program.").small().weak());
 
             ui.collapsing("Advanced", |ui| {
                 ui.horizontal(|ui| {
@@ -229,6 +253,14 @@ impl eframe::App for App {
             if let Some((ok, text)) = &self.status {
                 let col = if *ok { Color32::from_rgb(80, 200, 120) } else { Color32::from_rgb(230, 90, 90) };
                 ui.label(RichText::new(text).color(col));
+            }
+            if let Some(cue) = &self.finished {
+                ui.horizontal(|ui| {
+                    if ui.button("Show in folder").clicked() {
+                        show_in_folder(cue);
+                    }
+                    ui.label(RichText::new("Open the .cue file in your emulator, or burn it.").small().weak());
+                });
             }
             egui::ScrollArea::vertical().stick_to_bottom(true).max_height(160.0).show(ui, |ui| {
                 for l in &self.log {
@@ -282,9 +314,24 @@ fn cli(rom_path: &str, out_dir: &str, export_engine_exe: bool) -> i32 {
     }
 }
 
+/// A Windows GUI program starts without a console, so --cli would print nothing. Use the
+/// one it was started from.
+#[cfg(windows)]
+fn attach_console() {
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: no preconditions; it fails harmlessly if there is no parent console.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+#[cfg(not(windows))]
+fn attach_console() {}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--cli") {
+        attach_console();
         let export_engine_exe = args.get(3).map(String::as_str) == Some("--engine-exe");
         if !(args.len() == 3 || (args.len() == 4 && export_engine_exe)) {
             eprintln!("usage: pkmn-ps1-builder --cli <rom.gb> <output-dir> [--engine-exe]");

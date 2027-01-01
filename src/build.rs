@@ -1,6 +1,6 @@
 //! Assembles the disc contents and writes BIN/CUE.
 
-use crate::{cdimage, rom::Version};
+use crate::{cdimage, pack, rom::Version};
 use std::{
     fs,
     path::PathBuf,
@@ -18,17 +18,16 @@ pub struct BuildRequest {
     pub export_engine_exe: bool,
 }
 
-const SYSTEM_CNF: &str = "BOOT = cdrom:\\ENGINE.EXE;1\r\nTCB = 4\r\nEVENT = 10\r\nSTACK = 801FFFF0\r\n";
+fn system_cnf(boot_file: &str) -> String {
+    format!("BOOT = cdrom:\\{boot_file};1\r\nTCB = 4\r\nEVENT = 10\r\nSTACK = 801FFFF0\r\n")
+}
 
 /// Returns the path of the written .cue file.
 pub fn run(req: &BuildRequest, log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     let io = |ctx: &str, e: std::io::Error| format!("{ctx}: {e}");
 
-    let engine = req.engine.clone();
-    if !engine.starts_with(b"PS-X EXE") {
-        return Err("Engine is not a PS-X EXE (missing \"PS-X EXE\" header).".into());
-    }
-    log(format!("Engine: {} bytes", engine.len()));
+    let program = pack::with_rom(&req.engine, &req.rom)?;
+    log(format!("Engine with {}: {} bytes", req.version.name(), program.len()));
 
     let license = match &req.license {
         Some(p) => {
@@ -42,14 +41,12 @@ pub fn run(req: &BuildRequest, log: &mut dyn FnMut(String)) -> Result<PathBuf, S
         }
     };
 
-    log(format!("Adding {} ROM as GAME.GB ({} bytes)", req.version.name(), req.rom.len()));
     let disc = cdimage::Disc {
         system_id: "PLAYSTATION".into(),
         volume_id: req.version.volume_label().into(),
         files: vec![
-            cdimage::DiscFile { name: "SYSTEM.CNF".into(), data: SYSTEM_CNF.as_bytes().to_vec() },
-            cdimage::DiscFile { name: "ENGINE.EXE".into(), data: engine },
-            cdimage::DiscFile { name: "GAME.GB".into(), data: req.rom.clone() },
+            cdimage::DiscFile { name: "SYSTEM.CNF".into(), data: system_cnf(req.version.boot_file()).into_bytes() },
+            cdimage::DiscFile { name: req.version.boot_file().into(), data: program.clone() },
         ],
         license,
         unix_time: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
@@ -69,11 +66,11 @@ pub fn run(req: &BuildRequest, log: &mut dyn FnMut(String)) -> Result<PathBuf, S
     fs::write(&bin, &image).map_err(|e| io("write .bin", e))?;
     fs::write(&cue, cdimage::cue_sheet(&bin_name)).map_err(|e| io("write .cue", e))?;
     if req.export_engine_exe {
-        // This is a PS-X EXE, not a Windows executable. It is useful for emulator
-        // development and must be used with the disc image, which supplies GAME.GB.
+        // This is a PS-X EXE, not a Windows executable. It contains the game too, so
+        // emulators and loaders that accept such files can run it without the disc.
         let exe = req.out_dir.join(format!("{stem}_engine.exe"));
-        fs::write(&exe, &req.engine).map_err(|e| io("write PS-X .exe", e))?;
-        log(format!("Wrote {} (PS-X EXE; requires the disc for GAME.GB)", exe.display()));
+        fs::write(&exe, &program).map_err(|e| io("write PS-X .exe", e))?;
+        log(format!("Wrote {} (PS1 program with the game in it)", exe.display()));
     }
     log(format!("Wrote {}", bin.display()));
     log(format!("Wrote {}", cue.display()));
@@ -91,7 +88,7 @@ mod tests {
         let req = BuildRequest {
             rom: vec![7u8; 0x10_0000],
             version: Version::Blue,
-            engine: b"PS-X EXE-fake".to_vec(),
+            engine: pack::fake_engine(),
             out_dir: dir.join("out"),
             license: None,
             export_engine_exe: true,
@@ -99,11 +96,13 @@ mod tests {
         let cue = run(&req, &mut |_| {}).unwrap();
         let bin = fs::read(cue.with_file_name("pokemon_blue_ps1.bin")).unwrap();
         assert_eq!(bin.len() % 2352, 0);
+        // The disc has to boot the file that is actually on it.
+        let has = |s: &[u8]| bin.windows(s.len()).any(|w| w == s);
+        assert!(has(b"BOOT = cdrom:\\SLUS_999.02;1\r\n"));
+        assert!(has(b"\x0dSLUS_999.02;1"));
         assert!(fs::read_to_string(&cue).unwrap().contains("MODE2/2352"));
-        assert_eq!(
-            fs::read(cue.with_file_name("pokemon_blue_ps1_engine.exe")).unwrap(),
-            b"PS-X EXE-fake"
-        );
+        let exe = fs::read(cue.with_file_name("pokemon_blue_ps1_engine.exe")).unwrap();
+        assert!(exe.starts_with(b"PS-X EXE") && exe.len() > 4096);
         let _ = fs::remove_dir_all(&dir);
     }
 
